@@ -51,85 +51,99 @@ impl Ordering {
 /// successor therefore never pays for one, and adding a step to the plan does
 /// not have to widen every existing row (which would clone them all and break
 /// the sharing with the parent plan).
-#[derive(Debug, Clone, Default)]
-struct Row {
-    /// Words 0 and 1 (steps 1 to 128), inline: most plans need no more, and a
-    /// row is then one allocation (its `Rc`) instead of two.
-    inline: [u64; 2],
-    /// Words from 2 on, grown lazily.
-    spill: Vec<u64>,
+#[derive(Debug, Clone)]
+enum Row {
+    // Three words fit in the same payload as Vec. Shorter variants avoid
+    // scanning unused words; up to 192 steps need no separate word allocation.
+    Inline(u64),
+    Inline2([u64; 2]),
+    Inline3([u64; 3]),
+    Heap(Vec<u64>),
+}
+
+impl Default for Row {
+    fn default() -> Self {
+        Self::Inline(0)
+    }
 }
 
 impl Row {
     #[inline]
-    fn word(&self, k: usize) -> u64 {
-        if k < 2 {
-            self.inline[k]
-        } else {
-            self.spill.get(k - 2).copied().unwrap_or(0)
+    fn words(&self) -> &[u64] {
+        match self {
+            Self::Inline(word) => std::slice::from_ref(word),
+            Self::Inline2(words) => words,
+            Self::Inline3(words) => words,
+            Self::Heap(words) => words,
         }
     }
 
-    #[inline]
-    fn word_mut(&mut self, k: usize) -> &mut u64 {
-        if k < 2 {
-            &mut self.inline[k]
-        } else {
-            if k - 2 >= self.spill.len() {
-                self.spill.resize(k - 1, 0);
+    fn words_mut(&mut self, len: usize) -> &mut [u64] {
+        match (&*self, len) {
+            (Self::Inline(word), 2) => *self = Self::Inline2([*word, 0]),
+            (Self::Inline(word), 3) => *self = Self::Inline3([*word, 0, 0]),
+            (Self::Inline2(words), 3) => *self = Self::Inline3([words[0], words[1], 0]),
+            (Self::Inline(_) | Self::Inline2(_) | Self::Inline3(_), 4..) => {
+                let mut words = vec![0; len];
+                words[..self.words().len()].copy_from_slice(self.words());
+                *self = Self::Heap(words);
             }
-            &mut self.spill[k - 2]
+            _ => {}
         }
-    }
-
-    /// Number of words that may be nonzero.
-    #[inline]
-    fn len(&self) -> usize {
-        2 + self.spill.len()
+        match self {
+            Self::Inline(word) => std::slice::from_mut(word),
+            Self::Inline2(words) => words,
+            Self::Inline3(words) => words,
+            Self::Heap(words) => {
+                if words.len() < len {
+                    words.resize(len, 0);
+                }
+                words
+            }
+        }
     }
 
     #[inline]
     fn get(&self, i: usize) -> bool {
-        (self.word(i >> 6) >> (i & 63)) & 1 != 0
+        match self.words().get(i >> 6) {
+            Some(w) => (w >> (i & 63)) & 1 != 0,
+            None => false,
+        }
     }
 
     #[inline]
     fn set(&mut self, i: usize) {
-        *self.word_mut(i >> 6) |= 1u64 << (i & 63);
+        self.words_mut((i >> 6) + 1)[i >> 6] |= 1u64 << (i & 63);
     }
 
-    /// True iff every bit of `other` is already set here, so an `or_with` would
-    /// be a no-op. Checked before `Rc::make_mut` so untouched rows stay shared.
+    /// Check before copy-on-write so untouched rows stay shared.
     #[inline]
     fn contains_all(&self, other: &Row) -> bool {
-        (0..other.len()).all(|k| {
-            let ow = other.word(k);
-            self.word(k) & ow == ow
-        })
+        let words = self.words();
+        other
+            .words()
+            .iter()
+            .enumerate()
+            .all(|(k, &ow)| ow == 0 || words.get(k).is_some_and(|&sw| sw & ow == ow))
     }
 
     #[inline]
     fn or_with(&mut self, other: &Row) {
-        self.inline[0] |= other.inline[0];
-        self.inline[1] |= other.inline[1];
-        for (k, &ow) in other.spill.iter().enumerate() {
-            if ow != 0 {
-                *self.word_mut(k + 2) |= ow;
-            }
+        let other = other.words();
+        for (sw, &ow) in self.words_mut(other.len()).iter_mut().zip(other) {
+            *sw |= ow;
         }
     }
-
-    /// Number of set bits.
     fn count(&self) -> usize {
-        (0..self.len())
-            .map(|k| self.word(k).count_ones() as usize)
+        self.words()
+            .iter()
+            .map(|word| word.count_ones() as usize)
             .sum()
     }
 
-    /// Whether no bit is set.
     #[cfg(test)]
     fn is_empty(&self) -> bool {
-        (0..self.len()).all(|k| self.word(k) == 0)
+        self.words().iter().all(|&word| word == 0)
     }
 }
 
@@ -264,7 +278,9 @@ impl BinaryOrderings {
         }
         let row = |m: &mut crate::lifted_fdr::memstat::Mem, r: &Rc<Row>| {
             if m.rc("orderings.row", r) {
-                m.vec("orderings.row", &r.spill);
+                if let Row::Heap(words) = r.as_ref() {
+                    m.vec("orderings.row", words);
+                }
             }
         };
         match &self.succ {
@@ -291,8 +307,7 @@ impl BinaryOrderings {
             let mut succ = RowTable::default().expanded(words.len());
             for (k, &w) in words.iter().enumerate() {
                 if w != 0 {
-                    let mut row = Row::default();
-                    row.inline[0] = w;
+                    let row = Row::Inline(w);
                     succ[k] = Rc::new(row);
                 }
             }
@@ -662,6 +677,56 @@ mod tests {
     }
 
     #[test]
+    fn compact_closure_preserves_constraints_when_promoted_to_shared_rows() {
+        const N: usize = DENSE_STEPS + 2;
+        for seed in 1..20 {
+            let mut rng = seed;
+            let mut orderings = Rc::new(BinaryOrderings::new());
+            let mut reference = Reference::new(N);
+            for step in 1..=N {
+                orderings = orderings
+                    .refine_with_step(
+                        Ordering::new(step, StepTime::AtEnd, GOAL_ID, StepTime::AtStart),
+                        step,
+                    )
+                    .unwrap();
+                for _ in 0..6 {
+                    let a = xorshift(&mut rng) as usize % step + 1;
+                    let b = xorshift(&mut rng) as usize % step + 1;
+                    let parent = orderings.clone();
+                    let refined =
+                        orderings.refine(Ordering::new(a, StepTime::AtEnd, b, StepTime::AtStart));
+                    let old = reference.before.clone();
+                    assert_eq!(refined.is_some(), reference.refine(a, b));
+                    if let Some(child) = refined {
+                        orderings = child;
+                    }
+                    for x in 1..=N {
+                        for y in 1..=N {
+                            assert_eq!(parent.ordered_before(x, y), old[(x - 1) * N + y - 1]);
+                            assert_eq!(orderings.ordered_before(x, y), reference.get(x, y));
+                        }
+                    }
+                }
+            }
+        }
+        let parent = Rc::new(BinaryOrderings::new())
+            .refine_with_step(
+                Ordering::new(2, StepTime::AtEnd, GOAL_ID, StepTime::AtStart),
+                2,
+            )
+            .unwrap();
+        let (child, allocations) = crate::alloc_test::allocations_during(|| {
+            parent
+                .refine(Ordering::new(1, StepTime::AtEnd, 2, StepTime::AtStart))
+                .unwrap()
+        });
+        assert_eq!(allocations, 2); // One word vector and the collection's Rc.
+        assert_eq!(child.schedule().1, 2.0);
+        assert_eq!(parent.schedule().1, 1.0);
+    }
+
+    #[test]
     fn set_before_and_rows_grow_lazily() {
         let mut orderings = BinaryOrderings::new();
         orderings.high_id = 3;
@@ -757,7 +822,7 @@ mod tests {
 
     #[test]
     fn closure_matches_reference_across_block_and_word_boundaries() {
-        const N: usize = 130;
+        const N: usize = 194;
         let mut orderings = Rc::new(BinaryOrderings::new())
             .refine_with_step(
                 Ordering::new(N, StepTime::AtEnd, GOAL_ID, StepTime::AtStart),
@@ -776,6 +841,9 @@ mod tests {
             (97, 128),
             (128, 129),
             (129, 130),
+            (130, 192),
+            (192, 193),
+            (193, 194),
             (1, 64),
             (128, 32),
         ] {

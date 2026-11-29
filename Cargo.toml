@@ -32,6 +32,7 @@ highs-lp = ["good_lp/highs"]
 pddl = "0.3.1"
 clap = { version = "4", features = ["derive"] }
 thiserror = "2"
+smallvec = "1"
 # Pure-Rust LP modelling + solver (microlp backend) for the Lplan heuristic. No
 # system libraries required, so the core stays buildable everywhere.
 good_lp = { version = "1.13", default-features = false, features = ["microlp"] }

@@ -34,6 +34,34 @@ pub enum Literal {
     Negation(Atom),
 }
 
+/// A borrowed literal for probes that do not need to own the atom's terms.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum LiteralRef<'a> {
+    Atom(&'a Atom),
+    Negation(&'a Atom),
+}
+
+impl<'a> LiteralRef<'a> {
+    pub(crate) fn atom(self) -> &'a Atom {
+        match self {
+            Self::Atom(atom) | Self::Negation(atom) => atom,
+        }
+    }
+
+    pub(crate) fn negative(self) -> bool {
+        matches!(self, Self::Negation(_))
+    }
+}
+
+impl<'a> From<&'a Literal> for LiteralRef<'a> {
+    fn from(literal: &'a Literal) -> Self {
+        match literal {
+            Literal::Atom(atom) => Self::Atom(atom),
+            Literal::Negation(atom) => Self::Negation(atom),
+        }
+    }
+}
+
 impl Literal {
     pub fn atom(&self) -> &Atom {
         match self {

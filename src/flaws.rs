@@ -3,9 +3,9 @@
 use std::rc::Rc;
 
 use crate::effect::Effect;
-use crate::formula::{Formula, Literal};
+use crate::formula::{Formula, Literal, LiteralRef};
 use crate::orderings::StepTime;
-use crate::plan::Link;
+use crate::plan::LinkRef;
 use crate::predicates::PredicateTable;
 
 /// Time stamp on a literal open condition. For the classical subset only
@@ -31,6 +31,10 @@ pub struct OpenCondition {
     pub step_id: usize,
     pub condition: Rc<Formula>,
     pub when: FormulaTime,
+    /// Search-local occurrence identity. Literal occurrences can share their
+    /// immutable formula while still being removed independently. Zero retains
+    /// the legacy formula-pointer identity for manually constructed conditions.
+    pub occurrence: usize,
 }
 
 impl OpenCondition {
@@ -39,6 +43,15 @@ impl OpenCondition {
         match self.condition.as_ref() {
             Formula::Atom(a) => Some(Literal::Atom(a.clone())),
             Formula::Negation(a) => Some(Literal::Negation(a.clone())),
+            _ => None,
+        }
+    }
+
+    /// Borrows a literal directly from its shared formula during refinement.
+    pub(crate) fn literal_ref(&self) -> Option<LiteralRef<'_>> {
+        match self.condition.as_ref() {
+            Formula::Atom(atom) => Some(LiteralRef::Atom(atom)),
+            Formula::Negation(atom) => Some(LiteralRef::Negation(atom)),
             _ => None,
         }
     }
@@ -72,11 +85,13 @@ impl OpenCondition {
     }
 }
 
-/// Structural identity for chain removal. Open conditions in a plan are unique
-/// by `(step_id, condition)`; identity is by pointer equality on the `Rc`.
+/// Identity for chain removal. Generated literals carry distinct occurrence
+/// IDs even when they share a schema formula; clones preserve that identity.
+/// Zero-ID conditions retain the original `(step_id, formula pointer)` rule.
 impl PartialEq for OpenCondition {
     fn eq(&self, other: &Self) -> bool {
         self.step_id == other.step_id
+            && self.occurrence == other.occurrence
             && self.when == other.when
             && Rc::ptr_eq(&self.condition, &other.condition)
     }
@@ -85,7 +100,7 @@ impl PartialEq for OpenCondition {
 /// A threatened causal link: `step_id`'s `effect` may clobber `link`.
 #[derive(Debug, Clone)]
 pub struct Unsafe {
-    pub link: Link,
+    pub link: LinkRef,
     pub step_id: usize,
     pub effect: Rc<Effect>,
 }

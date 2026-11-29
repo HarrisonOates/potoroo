@@ -18,13 +18,13 @@
 //! antecedent is already contradicted at its step can never fire and is not
 //! reported as a threat.
 
-use std::borrow::Cow;
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Instant;
 
+use smallvec::SmallVec;
 use thiserror::Error;
 
 use crate::chain::{self, Chain};
@@ -57,6 +57,7 @@ mod gated;
 #[cfg(test)]
 mod h_score;
 mod lookahead;
+mod reuse_relaxation;
 mod search_diagnostic;
 
 /// A committed real step. Init and goal are represented by [`INIT_ID`] and
@@ -637,11 +638,11 @@ impl PartialPlan {
         }
     }
 
-    fn threat_active(&self, task: &Task, threat: &Threat) -> bool {
-        let Some(link) = self.link(threat.link) else {
-            return false;
-        };
-        if threat.step == link.producer || threat.step == link.consumer {
+    fn threat_active(&self, task: &Task, threat: &Threat, link: &CausalLink) -> bool {
+        if threat.step == link.producer
+            || threat.step == link.consumer
+            || !self.can_be_inside(threat.step, link)
+        {
             return false;
         }
         let Some(step) = self.step(threat.step) else {
@@ -654,14 +655,12 @@ impl PartialPlan {
             let Some(mutexes) = self.edelete.as_deref() else {
                 return false;
             };
-            return self.can_be_inside(step.id, link)
-                && precondition_e_deletes(&task.operators[step.operator], link.condition, mutexes);
+            return precondition_e_deletes(&task.operators[step.operator], link.condition, mutexes);
         }
         let Some(effect) = task.operators[step.operator].effects.get(threat.effect) else {
             return false;
         };
-        self.can_be_inside(step.id, link)
-            && self.effect_threatens(effect, link.condition)
+        self.effect_threatens(effect, link.condition)
             && !self.effect_cannot_fire(task, step, threat.effect)
     }
 
@@ -688,28 +687,42 @@ impl PartialPlan {
     }
 
     fn retain_active_threats(&mut self, task: &Task) {
-        let Some(first_dead) = self
-            .threats
-            .iter()
-            .position(|threat| !self.threat_active(task, threat))
-        else {
-            return;
-        };
-        let mut active = Vec::with_capacity(self.threats.len() - 1);
-        active.extend_from_slice(&self.threats[..first_dead]);
-        active.extend(
-            self.threats[first_dead + 1..]
-                .iter()
-                .filter(|threat| self.threat_active(task, threat))
-                .copied(),
-        );
-        self.threats = Rc::new(active);
+        // Threats are sorted by link index and links are newest first. Walk
+        // both backwards instead of starting from the chain head per threat.
+        let mut links = self.links();
+        let mut remaining_links = self.num_links;
+        let mut link = None;
+        let mut active: Option<Vec<Threat>> = None;
+        for (index, threat) in self.threats.iter().enumerate().rev() {
+            while remaining_links > threat.link {
+                link = links.next();
+                remaining_links -= 1;
+            }
+            let link = link.expect("threat refers to an existing causal link");
+            if self.threat_active(task, threat, link) {
+                if let Some(active) = &mut active {
+                    active.push(*threat);
+                }
+            } else if active.is_none() {
+                // Keep the original shared vector if every threat survives.
+                // The suffix already checked is live; collect in reverse order
+                // until the walk finishes, then restore discovery order.
+                let mut retained = Vec::with_capacity(self.threats.len() - 1);
+                retained.extend(self.threats[index + 1..].iter().rev().copied());
+                active = Some(retained);
+            }
+        }
+        if let Some(mut active) = active {
+            active.reverse();
+            self.threats = Rc::new(active);
+        }
     }
 
     /// Collect threats for one step/link pair. An unconditional effect or
     /// conflicting precondition requires ordering the step outside the link,
     /// which also resolves every conditional reason in this pair. Otherwise
     /// retain each conditional effect's distinct guard-disabling alternative.
+    #[inline]
     fn collect_link_threats(
         &self,
         task: &Task,
@@ -718,17 +731,65 @@ impl PartialPlan {
         link_index: usize,
         additions: &mut Vec<Threat>,
     ) {
-        if step.id == link.producer
-            || step.id == link.consumer
-            || !self.can_be_inside(step.id, link)
-        {
+        if step.id == link.producer || step.id == link.consumer {
             return;
         }
+        if self.edelete.is_none() && self.suppressed.is_empty() {
+            let first = task.operators[step.operator]
+                .effects
+                .iter()
+                .enumerate()
+                .find(|(_, effect)| {
+                    effect.variable == link.condition.variable
+                        && (effect.post != link.condition.value || self.positive_threats)
+                });
+            let Some((effect, assignment)) = first else {
+                return;
+            };
+            // The first conflicting unconditional assignment subsumes every
+            // later reason. It needs neither guard checks nor temporary entries
+            // for conditional threats. A conditional first reason takes the
+            // complete collector, preserving dominance and discovery order.
+            if assignment.conditions.is_empty() {
+                if self.can_be_inside(step.id, link) {
+                    additions.push(Threat {
+                        step: step.id,
+                        effect,
+                        link: link_index,
+                    });
+                }
+                return;
+            }
+        }
+        self.collect_guarded_link_threats(task, step, link, link_index, additions);
+    }
+
+    fn collect_guarded_link_threats(
+        &self,
+        task: &Task,
+        step: &Step,
+        link: &CausalLink,
+        link_index: usize,
+        additions: &mut Vec<Threat>,
+    ) {
+        if step.id == link.producer || step.id == link.consumer {
+            return;
+        }
+        // Most step/link pairs do not conflict at all. Consult the ordering
+        // matrix only after finding a conflicting assignment or precondition.
+        let mut inside = false;
         let start = additions.len();
         for (effect_index, effect) in task.operators[step.operator].effects.iter().enumerate() {
-            if self.effect_threatens(effect, link.condition)
-                && !self.effect_cannot_fire(task, step, effect_index)
-            {
+            if !self.effect_threatens(effect, link.condition) {
+                continue;
+            }
+            if !inside {
+                if !self.can_be_inside(step.id, link) {
+                    return;
+                }
+                inside = true;
+            }
+            if !self.effect_cannot_fire(task, step, effect_index) {
                 if effect.conditions.is_empty() {
                     additions.truncate(start);
                 }
@@ -744,7 +805,8 @@ impl PartialPlan {
         }
         if self.edelete.as_deref().is_some_and(|mutexes| {
             precondition_e_deletes(&task.operators[step.operator], link.condition, mutexes)
-        }) {
+        }) && (inside || self.can_be_inside(step.id, link))
+        {
             additions.truncate(start);
             additions.push(Threat {
                 step: step.id,
@@ -754,7 +816,7 @@ impl PartialPlan {
         }
     }
 
-    fn add_link_threats(&mut self, task: &Task, link_index: usize) {
+    fn add_link_threats(&mut self, task: &Task, effect_variables: &[u64], link_index: usize) {
         debug_assert_eq!(link_index + 1, self.num_links);
         let link = *self.threatened_link(&Threat {
             step: 0,
@@ -763,7 +825,13 @@ impl PartialPlan {
         });
         let link = &link;
         let mut additions = Vec::new();
+        let variable = 1u64 << (link.condition.variable % 64);
         for step in self.steps() {
+            // E-deletion also includes cross-variable mutexes and conflicting
+            // preconditions, so its candidates cannot use the effect filter.
+            if self.edelete.is_none() && effect_variables[step.operator] & variable == 0 {
+                continue;
+            }
             self.collect_link_threats(task, step, link, link_index, &mut additions);
         }
         // Steps were visited newest first; the cache is kept in discovery
@@ -777,12 +845,20 @@ impl PartialPlan {
         extend_cow(&mut self.threats, additions);
     }
 
-    fn add_step_threats(&mut self, task: &Task, step_id: usize) {
+    fn add_step_threats(&mut self, task: &Task, effect_variables: &[u64], step_id: usize) {
         let step = *self.step(step_id).expect("the step was just added");
         let step = &step;
         let mut additions = Vec::new();
         let num_links = self.num_links;
+        let variables = if self.edelete.is_some() {
+            u64::MAX
+        } else {
+            effect_variables[step.operator]
+        };
         for (position, link) in self.links().enumerate() {
+            if variables & (1u64 << (link.condition.variable % 64)) == 0 {
+                continue;
+            }
             let link_index = num_links - 1 - position;
             self.collect_link_threats(task, step, link, link_index, &mut additions);
         }
@@ -1008,10 +1084,109 @@ pub fn validate_all(task: &Task, stages: &[Parameters]) -> Result<(), Error> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Achiever {
     operator: usize,
     effect: usize,
+}
+
+/// Dense fact lookup into one allocation of operator/effect pairs. Lists stay
+/// in operator/effect order, including after pruning. An absent list differs
+/// from one emptied by pruning: NEW flaw selection historically tests presence.
+struct AchieverTable {
+    offsets: Box<[usize]>,
+    ranges: Box<[std::ops::Range<usize>]>,
+    entries: Vec<Achiever>,
+}
+
+impl AchieverTable {
+    fn new(task: &Task) -> Self {
+        let mut offsets = Vec::with_capacity(task.variables.len() + 1);
+        offsets.push(0);
+        for variable in &task.variables {
+            offsets.push(offsets.last().unwrap() + variable.values.len());
+        }
+        let mut ranges = vec![0..0; *offsets.last().unwrap()];
+        for operator in &task.operators {
+            for effect in &operator.effects {
+                ranges[offsets[effect.variable] + effect.post].end += 1;
+            }
+        }
+        let mut len = 0;
+        for range in &mut ranges {
+            let count = range.end;
+            if count == 0 {
+                *range = usize::MAX..usize::MAX;
+            } else {
+                // The end is a write cursor until the second pass fills it.
+                *range = len..len;
+                len += count;
+            }
+        }
+        let mut entries = vec![
+            Achiever {
+                operator: 0,
+                effect: 0
+            };
+            len
+        ];
+        for (operator, action) in task.operators.iter().enumerate() {
+            for (effect, assignment) in action.effects.iter().enumerate() {
+                let range = &mut ranges[offsets[assignment.variable] + assignment.post];
+                entries[range.end] = Achiever { operator, effect };
+                range.end += 1;
+            }
+        }
+        Self {
+            offsets: offsets.into_boxed_slice(),
+            ranges: ranges.into_boxed_slice(),
+            entries,
+        }
+    }
+
+    #[inline]
+    fn range(&self, fact: &Fact) -> Option<&std::ops::Range<usize>> {
+        let start = *self.offsets.get(fact.variable)?;
+        let end = *self.offsets.get(fact.variable + 1)?;
+        if fact.value >= end - start {
+            return None;
+        }
+        let range = &self.ranges[start + fact.value];
+        (range.start != usize::MAX).then_some(range)
+    }
+
+    #[inline]
+    fn get(&self, fact: &Fact) -> Option<&[Achiever]> {
+        self.range(fact).map(|range| &self.entries[range.clone()])
+    }
+
+    fn contains_key(&self, fact: &Fact) -> bool {
+        self.range(fact).is_some()
+    }
+
+    /// Compact survivors in place without changing any list's order or
+    /// dropping the presence marker of a list whose last achiever was pruned.
+    fn retain(&mut self, mut keep: impl FnMut(&Achiever) -> bool) -> usize {
+        let mut next = 0;
+        for range in &mut self.ranges {
+            if range.start == usize::MAX {
+                continue;
+            }
+            let old = range.clone();
+            range.start = next;
+            for index in old {
+                let achiever = self.entries[index];
+                if keep(&achiever) {
+                    self.entries[next] = achiever;
+                    next += 1;
+                }
+            }
+            range.end = next;
+        }
+        let removed = self.entries.len() - next;
+        self.entries.truncate(next);
+        removed
+    }
 }
 
 /// Open-condition prefixes shared only while producing new-step siblings.
@@ -1068,18 +1243,92 @@ impl NewStepOpenConditions {
     }
 }
 
+/// Built only when a flaw-selection pass needs repeated reuse counts on a
+/// longer plan. References stay local to that pass, never in queued plans.
+struct SupportSteps<'a> {
+    plan: &'a PartialPlan,
+    sorted: OnceCell<SupportStepIndex<'a>>,
+    scanned: Cell<bool>,
+}
+
+struct SupportStepIndex<'a> {
+    steps: SmallVec<[&'a Step; 64]>,
+    /// Operator and start offset; the next group supplies the end offset.
+    groups: SmallVec<[(usize, usize); 16]>,
+}
+
+impl<'a> SupportSteps<'a> {
+    fn new(plan: &'a PartialPlan) -> Self {
+        Self {
+            plan,
+            sorted: OnceCell::new(),
+            scanned: Cell::new(false),
+        }
+    }
+
+    fn worth_indexing(&self, remaining: i32, achievers: usize) -> bool {
+        // Short counts usually stop quickly unless achievers are sparse among
+        // committed steps. Wait for a second substantial query to amortize
+        // sorting, then use the index for subsequent reuse counts.
+        let sparse = achievers <= self.plan.num_steps() / 8;
+        self.sorted.get().is_some() || ((remaining > 2 || sparse) && self.scanned.replace(true))
+    }
+
+    fn for_operator(&self, operator: usize) -> &[&'a Step] {
+        let index = self.sorted.get_or_init(|| {
+            let mut steps: SmallVec<[_; 64]> = self.plan.steps().collect();
+            steps.sort_unstable_by_key(|step| step.operator);
+            let mut groups = SmallVec::new();
+            for (start, step) in steps.iter().enumerate() {
+                if start == 0 || step.operator != steps[start - 1].operator {
+                    groups.push((step.operator, start));
+                }
+            }
+            SupportStepIndex { steps, groups }
+        });
+        let group = index.groups.partition_point(|&(op, _)| op < operator);
+        let Some(&(op, start)) = index.groups.get(group) else {
+            return &[];
+        };
+        if op != operator {
+            return &[];
+        }
+        let end = index
+            .groups
+            .get(group + 1)
+            .map_or(index.steps.len(), |&(_, start)| start);
+        &index.steps[start..end]
+    }
+}
+
+/// Conservative effect-variable filter: collisions only admit extra candidates.
+/// Kept once per task (eight bytes per operator), never on queued partial plans.
+fn effect_variable_signatures(task: &Task) -> Box<[u64]> {
+    task.operators
+        .iter()
+        .map(|operator| {
+            operator.effects.iter().fold(0, |variables, effect| {
+                variables | (1u64 << (effect.variable % 64))
+            })
+        })
+        .collect()
+}
+
 struct Planner<'a> {
     task: &'a Task,
-    achievers: HashMap<Fact, Vec<Achiever>>,
+    achievers: AchieverTable,
     variable_has_effect: Vec<bool>,
-    operator_preconditions: Vec<Vec<Fact>>,
-    effect_requirements: Vec<Vec<Vec<Fact>>>,
+    effect_variables: Box<[u64]>,
+    operator_preconditions: Vec<Rc<[Fact]>>,
+    effect_requirements: Vec<Vec<Rc<[Fact]>>>,
     derived_supports: HashMap<Fact, Vec<Vec<Fact>>>,
     base_relaxed: RelaxedValues,
-    /// Value-token deficit tables for `TADD`; see [`crate::token`].
-    tokens: crate::token::TokenTable,
+    reuse_relaxed: OnceCell<RefCell<reuse_relaxation::ReuseRelaxation>>,
+    /// Heuristic-specific models are built on demand so ADD does not retain
+    /// tables it never consults. Value-token deficits: see [`crate::token`].
+    tokens: OnceCell<crate::token::TokenTable>,
     /// Domain-transition token flow tables for `FLOW`; see [`crate::flow`].
-    flow: crate::flow::FlowTable,
+    flow: OnceCell<crate::flow::FlowTable>,
     /// The same flow with transitions priced at their operator cost alone,
     /// built on first use.
     flow0: OnceCell<crate::flow::FlowTable>,
@@ -1087,7 +1336,7 @@ struct Planner<'a> {
     hyb_mode: u8,
     repop: OnceCell<Result<crate::repop::Graph, crate::memory::StopReason>>,
     ff: OnceCell<Result<crate::ff::Graph, crate::memory::StopReason>>,
-    lmcut: Result<FdrLmCut, LmCutBuildError>,
+    lmcut: OnceCell<Result<FdrLmCut, LmCutBuildError>>,
     action_cost: ActionCost,
     /// Shared mutex table for e-deletion, installed on the initial plan.
     edelete: Option<Rc<crate::cutset::FactMutexes>>,
@@ -1102,13 +1351,13 @@ struct Planner<'a> {
     /// when `-p recursion` asks for it.
     fact_graph: Option<crate::fdr_pruning::FactGraph>,
     /// The compiled relaxation behind `CLADD`/`CLFF`; see [`crate::cl_relax`].
-    compiled: crate::cl_relax::CompiledRelaxation,
+    compiled: OnceCell<crate::cl_relax::CompiledRelaxation>,
     /// `POTOROO_PREF_SET=cl`: relaxed plans kept from the heuristic's own CLFF
     /// evaluation of a plan, by plan id, until that plan is expanded.
     pref_cache: std::cell::RefCell<FastMap<usize, Rc<crate::cl_relax::Support>>>,
     /// The task's fact landmarks, for `LM`; see
     /// [`crate::cl_relax::CompiledRelaxation::fact_landmarks`].
-    landmarks: Vec<Fact>,
+    landmarks: OnceCell<Vec<Fact>>,
     /// Whether non-minimality pruning is on.
     minimality: bool,
     /// Interchangeable objects laid out over the operators, when `-p symmetry`
@@ -1146,7 +1395,7 @@ impl<'a> Planner<'a> {
     }
 
     fn with_action_cost(task: &'a Task, action_cost: ActionCost) -> Self {
-        let mut achievers: HashMap<Fact, Vec<Achiever>> = HashMap::new();
+        let achievers = AchieverTable::new(task);
         let mut variable_has_effect = vec![false; task.variables.len()];
         let mut derived_supports = HashMap::new();
         for (variable, values) in task.variables.iter().enumerate() {
@@ -1166,23 +1415,39 @@ impl<'a> Planner<'a> {
         let operator_preconditions = task
             .operators
             .iter()
-            .map(|operator| operator.preconditions())
+            .map(|operator| Rc::<[Fact]>::from(operator.preconditions()))
             .collect::<Vec<_>>();
         let effect_requirements = task
             .operators
             .iter()
             .zip(&operator_preconditions)
             .map(|(operator, preconditions)| {
+                // Most effects are unconditional and need exactly the same
+                // facts as their operator. Conditional siblings can share too,
+                // but only if their complete, ordered requirement lists match.
+                let mut shared: FastSet<Rc<[Fact]>> = FastSet::default();
                 operator
                     .effects
                     .iter()
                     .map(|effect| {
-                        let mut required = preconditions.clone();
+                        if effect
+                            .conditions
+                            .iter()
+                            .all(|fact| preconditions.contains(fact))
+                        {
+                            return preconditions.clone();
+                        }
+                        let mut required = preconditions.to_vec();
                         for &condition in &effect.conditions {
                             if !required.contains(&condition) {
                                 required.push(condition);
                             }
                         }
+                        if let Some(existing) = shared.get(required.as_slice()) {
+                            return existing.clone();
+                        }
+                        let required: Rc<[Fact]> = required.into();
+                        shared.insert(required.clone());
                         required
                     })
                     .collect()
@@ -1190,52 +1455,26 @@ impl<'a> Planner<'a> {
             .collect::<Vec<_>>();
         let base_relaxed =
             build_base_relaxed_values(task, &effect_requirements, &derived_supports, action_cost);
-        let lmcut = FdrLmCut::new(task, action_cost);
-        let operator_costs = task
-            .operators
-            .iter()
-            .map(|operator| action_cost.resolve(operator.cost) as f32)
-            .collect::<Vec<_>>();
-        let tokens = crate::token::TokenTable::new(
-            task,
-            &base_relaxed.cost,
-            &effect_requirements,
-            &operator_costs,
-        );
-        let flow = crate::flow::FlowTable::new(
-            task,
-            &base_relaxed.cost,
-            &effect_requirements,
-            &operator_costs,
-        );
-        for (operator_index, operator) in task.operators.iter().enumerate() {
-            for (effect_index, effect) in operator.effects.iter().enumerate() {
+        for operator in &task.operators {
+            for effect in &operator.effects {
                 variable_has_effect[effect.variable] = true;
-                achievers
-                    .entry(effect.assignment())
-                    .or_default()
-                    .push(Achiever {
-                        operator: operator_index,
-                        effect: effect_index,
-                    });
             }
         }
-        let compiled =
-            crate::cl_relax::CompiledRelaxation::new(task, &effect_requirements, action_cost);
-        let landmarks = compiled.fact_landmarks();
         Planner {
             task,
             achievers,
             variable_has_effect,
+            effect_variables: effect_variable_signatures(task),
             operator_preconditions,
             effect_requirements,
-            compiled,
+            compiled: OnceCell::new(),
             pref_cache: Default::default(),
-            landmarks,
+            landmarks: OnceCell::new(),
             derived_supports,
             base_relaxed,
-            tokens,
-            flow,
+            reuse_relaxed: OnceCell::new(),
+            tokens: OnceCell::new(),
+            flow: OnceCell::new(),
             flow0: OnceCell::new(),
             flowm: OnceCell::new(),
             hyb_mode: std::env::var("POTOROO_HYB")
@@ -1244,7 +1483,7 @@ impl<'a> Planner<'a> {
                 .unwrap_or(3),
             repop: OnceCell::new(),
             ff: OnceCell::new(),
-            lmcut,
+            lmcut: OnceCell::new(),
             action_cost,
             edelete: None,
             support_mutexes: None,
@@ -1375,7 +1614,7 @@ impl<'a> Planner<'a> {
                         .map_err(Error::Unsupported)?;
                 }
                 HVal::LmCut | HVal::LmCutR => {
-                    if let Err(error) = &self.lmcut {
+                    if let Err(error) = self.lmcut() {
                         return Err(Error::Unsupported(error.to_string()));
                     }
                 }
@@ -1431,20 +1670,17 @@ impl<'a> Planner<'a> {
                 // All applicability conditions and the selected effect's guards
                 // must coexist. Removing these templates preserves operator ids
                 // and still permits any number of fresh action occurrences.
-                for achievers in self.achievers.values_mut() {
-                    let before = achievers.len();
-                    achievers.retain(|achiever| {
-                        let required: Vec<_> = self.effect_requirements[achiever.operator]
-                            [achiever.effect]
-                            .iter()
-                            .copied()
-                            .filter(|fact| !self.task.is_derived_variable(fact.variable))
-                            .collect();
-                        !mutexes.inconsistent(&required)
-                    });
-                    if prune.h2 {
-                        self.h2.supporters_removed += before - achievers.len();
-                    }
+                let removed = self.achievers.retain(|achiever| {
+                    let required: Vec<_> = self.effect_requirements[achiever.operator]
+                        [achiever.effect]
+                        .iter()
+                        .copied()
+                        .filter(|fact| !self.task.is_derived_variable(fact.variable))
+                        .collect();
+                    !mutexes.inconsistent(&required)
+                });
+                if prune.h2 {
+                    self.h2.supporters_removed += removed;
                 }
                 self.support_mutexes = Some(mutexes);
             }
@@ -1822,7 +2058,7 @@ impl<'a> Planner<'a> {
                 if !dead && pathmax && !plan.complete(self.task) {
                     if let (Some(lookahead), Some(lmcut), RankTerm::Score(f)) = (
                         self.lookahead.as_ref(),
-                        self.lmcut.as_ref().ok(),
+                        self.lmcut().as_ref().ok(),
                         current_rank0,
                     ) {
                         let free: Vec<usize> = plan.steps().map(|step| step.operator).collect();
@@ -2395,7 +2631,11 @@ impl<'a> Planner<'a> {
             // The regular plan representation stores steps newest-first and
             // emits reuse in that order. Reverse the insertion-ordered vector
             // to preserve the same deterministic preference.
+            let variable = 1u64 << (open.condition.variable % 64);
             for step in plan.steps() {
+                if self.effect_variables[step.operator] & variable == 0 {
+                    continue;
+                }
                 if !plan.orderings.possibly_before(
                     step.id,
                     StepTime::AtEnd,
@@ -2404,10 +2644,12 @@ impl<'a> Planner<'a> {
                 ) {
                     continue;
                 }
-                for achiever in achievers.iter().filter(|a| {
-                    a.operator == step.operator
-                        && !plan.effect_cannot_fire(self.task, step, a.effect)
-                }) {
+                let first = achievers.partition_point(|a| a.operator < step.operator);
+                for achiever in achievers[first..]
+                    .iter()
+                    .take_while(|a| a.operator == step.operator)
+                    .filter(|a| !plan.effect_cannot_fire(self.task, step, a.effect))
+                {
                     let effect = &self.task.operators[achiever.operator].effects[achiever.effect];
                     if let Some(child) = self.support(
                         plan,
@@ -2471,7 +2713,7 @@ impl<'a> Planner<'a> {
         if !child.settle(self.task) {
             return None;
         }
-        child.add_link_threats(self.task, link_index);
+        child.add_link_threats(self.task, &self.effect_variables, link_index);
         Some(child)
     }
 
@@ -2503,8 +2745,8 @@ impl<'a> Planner<'a> {
         if !child.settle(self.task) {
             return None;
         }
-        child.add_link_threats(self.task, link_index);
-        child.add_step_threats(self.task, new_id);
+        child.add_link_threats(self.task, &self.effect_variables, link_index);
+        child.add_step_threats(self.task, &self.effect_variables, new_id);
         Some(child)
     }
 
@@ -2717,16 +2959,23 @@ impl<'a> Planner<'a> {
         // recency counts up from the oldest, as it does for threats.
         let local_consumer = plan.open_conditions().next().map(|open| open.consumer);
         let num_open = plan.num_open_conditions();
+        let support_steps = SupportSteps::new(plan);
 
         for criterion in order.criteria() {
-            let mut candidates = Vec::new();
+            let mut selected = None;
             let relaxed = matches!(
                 criterion.order,
                 OrderType::Lc | OrderType::Mc | OrderType::Lw | OrderType::Mw
             )
             .then(|| self.relaxed_values(plan, criterion.reuse));
             if criterion.non_separable || criterion.separable {
-                for (index, threat) in threats.iter().enumerate() {
+                // Threats are sorted by link index; links are newest first.
+                // Walk both backwards instead of restarting the link chain
+                // for every threat. Explicit recency keys preserve all ties.
+                let mut links = plan.links();
+                let mut remaining_links = plan.num_links;
+                let mut link = None;
+                for (index, threat) in threats.iter().enumerate().rev() {
                     // A threat already standing behind a posted disjunction is
                     // not a flaw to branch on: the constraint is doing the work.
                     if plan.threat_covered(threat) {
@@ -2742,17 +2991,28 @@ impl<'a> Planner<'a> {
                     if !applies {
                         continue;
                     }
-                    let refinements = self.threat_refinement_count(plan, threat, confrontations);
+                    while remaining_links > threat.link {
+                        link = links.next();
+                        remaining_links -= 1;
+                    }
+                    let link = link.expect("threat refers to an existing causal link");
+                    let refinements = self
+                        .threat_ordering_count(plan, threat, link)
+                        .saturating_add(i32::try_from(confrontations).unwrap_or(i32::MAX));
                     if refinements <= criterion.max_refinements {
-                        candidates.push(FlawCandidate {
-                            flaw: SelectedFlaw::Threat(*threat),
-                            is_threat: true,
-                            refinements,
-                            recency: index,
-                            has_new: false,
-                            has_reuse: false,
-                            estimate: 0.0,
-                        });
+                        consider_candidate(
+                            &mut selected,
+                            FlawCandidate {
+                                flaw: SelectedFlaw::Threat(*threat),
+                                is_threat: true,
+                                refinements,
+                                recency: index,
+                                has_new: false,
+                                has_reuse: false,
+                                estimate: 0.0,
+                            },
+                            criterion.order,
+                        );
                     }
                 }
             }
@@ -2764,10 +3024,27 @@ impl<'a> Planner<'a> {
                 // Most criteria only need eligibility, not the exact count.
                 // ZLIFO's zero/one tests can stop at one/two; unrestricted
                 // LIFO needs no supporter walk at all.
-                let refinements = if matches!(criterion.order, OrderType::Lr | OrderType::Mr) {
-                    self.open_refinement_count(plan, open)
+                let refinements = if criterion.order == OrderType::Lr {
+                    // A count strictly above the best eligible candidate cannot
+                    // win. Keep equality exact to preserve recency/threat ties.
+                    let best = selected
+                        .as_ref()
+                        .map_or(criterion.max_refinements, |best| best.refinements);
+                    self.open_refinement_count_up_to(
+                        plan,
+                        open,
+                        best.saturating_add(1),
+                        Some(&support_steps),
+                    )
+                } else if criterion.order == OrderType::Mr {
+                    self.open_refinement_count_up_to(plan, open, i32::MAX, Some(&support_steps))
                 } else if criterion.max_refinements < i32::MAX {
-                    self.open_refinement_count_up_to(plan, open, criterion.max_refinements + 1)
+                    self.open_refinement_count_up_to(
+                        plan,
+                        open,
+                        criterion.max_refinements + 1,
+                        None,
+                    )
                 } else {
                     0
                 };
@@ -2779,26 +3056,29 @@ impl<'a> Planner<'a> {
                         || self.derived_supports.contains_key(&open.condition));
                 let has_reuse = criterion.order == OrderType::Reuse && self.has_reuse(plan, open);
                 let estimate = if let Some(estimates) = &relaxed {
+                    let estimate = estimates.get(open.condition);
                     match criterion.order {
-                        OrderType::Lw | OrderType::Mw => {
-                            estimates.work[open.condition.variable][open.condition.value] as f32
-                        }
-                        _ => estimates.cost[open.condition.variable][open.condition.value],
+                        OrderType::Lw | OrderType::Mw => estimate.work as f32,
+                        _ => estimate.cost,
                     }
                 } else {
                     0.0
                 };
-                candidates.push(FlawCandidate {
-                    flaw: SelectedFlaw::Open(open.clone()),
-                    is_threat: false,
-                    refinements,
-                    recency: index,
-                    has_new,
-                    has_reuse,
-                    estimate,
-                });
+                consider_candidate(
+                    &mut selected,
+                    FlawCandidate {
+                        flaw: SelectedFlaw::Open(open.clone()),
+                        is_threat: false,
+                        refinements,
+                        recency: index,
+                        has_new,
+                        has_reuse,
+                        estimate,
+                    },
+                    criterion.order,
+                );
             }
-            if let Some(candidate) = choose_candidate(candidates, criterion.order) {
+            if let Some(candidate) = selected {
                 return candidate.flaw;
             }
         }
@@ -2896,8 +3176,9 @@ impl<'a> Planner<'a> {
         i32::from(demote) + i32::from(promote)
     }
 
+    #[cfg(test)]
     fn open_refinement_count(&self, plan: &PartialPlan, open: &OpenCondition) -> i32 {
-        self.open_refinement_count_up_to(plan, open, i32::MAX)
+        self.open_refinement_count_up_to(plan, open, i32::MAX, None)
     }
 
     /// Exactly min(full_count, cap). Every fresh template contributes even if
@@ -2908,8 +3189,9 @@ impl<'a> Planner<'a> {
         plan: &PartialPlan,
         open: &OpenCondition,
         cap: i32,
+        steps: Option<&SupportSteps<'_>>,
     ) -> i32 {
-        let count = self.count_open_supporters(plan, open, cap);
+        let count = self.count_open_supporters(plan, open, cap, steps);
         #[cfg(test)]
         assert_eq!(
             count,
@@ -2918,7 +3200,13 @@ impl<'a> Planner<'a> {
         count
     }
 
-    fn count_open_supporters(&self, plan: &PartialPlan, open: &OpenCondition, cap: i32) -> i32 {
+    fn count_open_supporters(
+        &self,
+        plan: &PartialPlan,
+        open: &OpenCondition,
+        cap: i32,
+        steps: Option<&SupportSteps<'_>>,
+    ) -> i32 {
         debug_assert!(cap > 0);
         let mut count = 0;
         if let Some(supports) = self.derived_supports.get(&open.condition) {
@@ -2938,7 +3226,55 @@ impl<'a> Planner<'a> {
             if count >= cap {
                 return cap;
             }
+            if let Some(steps) = steps.filter(|steps| {
+                plan.num_steps() >= 32
+                    && achievers.len() < plan.num_steps()
+                    && steps.worth_indexing(cap - count, achievers.len())
+            }) {
+                debug_assert!(std::ptr::eq(plan, steps.plan));
+                for group in achievers.chunk_by(|a, b| a.operator == b.operator) {
+                    for &step in steps.for_operator(group[0].operator) {
+                        if !plan.orderings.possibly_before(
+                            step.id,
+                            StepTime::AtEnd,
+                            open.consumer,
+                            StepTime::AtStart,
+                        ) {
+                            continue;
+                        }
+                        for achiever in group {
+                            if !plan.effect_cannot_fire(self.task, step, achiever.effect)
+                                && self.support_requirements_possible(
+                                    plan,
+                                    step.id,
+                                    &self.task.operators[step.operator].effects[achiever.effect]
+                                        .conditions,
+                                )
+                            {
+                                count += 1;
+                                if count == cap {
+                                    return cap;
+                                }
+                            }
+                        }
+                    }
+                }
+                return count;
+            }
+            let variable = 1u64 << (open.condition.variable % 64);
             for step in plan.steps() {
+                if self.effect_variables[step.operator] & variable == 0 {
+                    continue;
+                }
+                let first = achievers.partition_point(|a| a.operator < step.operator);
+                // Unrelated committed operators cannot support this fact;
+                // avoid ordering lookups for them as well as effect checks.
+                if achievers
+                    .get(first)
+                    .is_none_or(|a| a.operator != step.operator)
+                {
+                    continue;
+                }
                 if !plan.orderings.possibly_before(
                     step.id,
                     StepTime::AtEnd,
@@ -2947,9 +3283,11 @@ impl<'a> Planner<'a> {
                 ) {
                     continue;
                 }
-                for achiever in achievers {
-                    if achiever.operator == step.operator
-                        && !plan.effect_cannot_fire(self.task, step, achiever.effect)
+                for achiever in achievers[first..]
+                    .iter()
+                    .take_while(|a| a.operator == step.operator)
+                {
+                    if !plan.effect_cannot_fire(self.task, step, achiever.effect)
                         && self.support_requirements_possible(
                             plan,
                             step.id,
@@ -3074,7 +3412,7 @@ impl<'a> Planner<'a> {
                 break;
             }
             let forced = plan.open_conditions().find_map(|open| {
-                let count = self.open_refinement_count_up_to(&plan, open, 2);
+                let count = self.open_refinement_count_up_to(&plan, open, 2, None);
                 (count <= 1).then(|| (open.clone(), count))
             });
             let Some((open, count)) = forced else {
@@ -3143,16 +3481,23 @@ impl<'a> Planner<'a> {
         self.achievers
             .get(&open.condition)
             .is_some_and(|achievers| {
+                let variable = 1u64 << (open.condition.variable % 64);
                 plan.steps().any(|step| {
-                    plan.orderings.possibly_before(
-                        step.id,
-                        StepTime::AtEnd,
-                        open.consumer,
-                        StepTime::AtStart,
-                    ) && achievers.iter().any(|achiever| {
-                        achiever.operator == step.operator
-                            && !plan.effect_cannot_fire(self.task, step, achiever.effect)
-                    })
+                    if self.effect_variables[step.operator] & variable == 0
+                        || !plan.orderings.possibly_before(
+                            step.id,
+                            StepTime::AtEnd,
+                            open.consumer,
+                            StepTime::AtStart,
+                        )
+                    {
+                        return false;
+                    }
+                    let first = achievers.partition_point(|a| a.operator < step.operator);
+                    achievers[first..]
+                        .iter()
+                        .take_while(|a| a.operator == step.operator)
+                        .any(|a| !plan.effect_cannot_fire(self.task, step, a.effect))
                 })
             })
     }
@@ -3210,7 +3555,7 @@ impl<'a> Planner<'a> {
             let Some(link) = child.links().next() else {
                 return false;
             };
-            return match support.supporter(self.compiled.encode(link.condition)) {
+            return match support.supporter(self.compiled().encode(link.condition)) {
                 Some(Supporter::Initial) => link.producer == INIT_ID,
                 Some(Supporter::Step(index)) => link.producer == index + 1,
                 _ => false,
@@ -3220,8 +3565,9 @@ impl<'a> Planner<'a> {
     }
 
     fn ff_estimate(&self, plan: &PartialPlan, params: &Parameters, reuse: bool) -> Option<f32> {
-        self.ff_plan(plan, params, reuse)
-            .map(|actions| actions.len() as f32)
+        self.ff_graph(params)?
+            .count(self.ff_goals(plan, reuse))
+            .map(|count| count as f32)
     }
 
     /// Existing support is free only for this consumer and only when the
@@ -3240,19 +3586,27 @@ impl<'a> Planner<'a> {
         })
     }
 
-    /// Filter existing support per open occurrence BEFORE deduplicating facts:
-    /// one eligible consumer must not make a differently ordered consumer free.
-    fn ff_plan(&self, plan: &PartialPlan, params: &Parameters, reuse: bool) -> Option<Vec<usize>> {
-        let graph = self
-            .ff
+    fn ff_graph(&self, params: &Parameters) -> Option<&crate::ff::Graph> {
+        self.ff
             .get_or_init(|| crate::ff::Graph::build(self.task, params))
             .as_ref()
-            .ok()?;
-        let goals = plan
-            .open_conditions()
-            .filter(|open| !reuse || !self.has_ff_reuse(plan, open))
-            .map(|open| open.condition);
-        graph.extract(goals)
+            .ok()
+    }
+
+    /// Filter existing support per open occurrence BEFORE deduplicating facts:
+    /// one eligible consumer must not make a differently ordered consumer free.
+    fn ff_goals<'p>(
+        &'p self,
+        plan: &'p PartialPlan,
+        reuse: bool,
+    ) -> impl Iterator<Item = Fact> + 'p {
+        plan.open_conditions()
+            .filter(move |open| !reuse || !self.has_ff_reuse(plan, open))
+            .map(|open| open.condition)
+    }
+
+    fn ff_plan(&self, plan: &PartialPlan, params: &Parameters, reuse: bool) -> Option<Vec<usize>> {
+        self.ff_graph(params)?.extract(self.ff_goals(plan, reuse))
     }
 
     fn compute_rank_both(&self, plan: &PartialPlan, params: &Parameters) -> (Rank, Rank) {
@@ -3400,17 +3754,11 @@ impl<'a> Planner<'a> {
                                 .map(|variable| vec![0.0; variable.values.len()])
                                 .collect::<Vec<_>>()
                         };
-                        let costs = self
-                            .task
-                            .operators
-                            .iter()
-                            .map(|operator| self.action_cost.resolve(operator.cost) as f32)
-                            .collect::<Vec<_>>();
                         let mut table = crate::flow::FlowTable::new(
                             self.task,
                             &zero,
                             &self.effect_requirements,
-                            &costs,
+                            &self.operator_costs(),
                         );
                         // Prevail and derived needs keep their additive costs.
                         table.set_additive(&self.base_relaxed.cost);
@@ -3512,6 +3860,40 @@ impl<'a> Planner<'a> {
         (rank, grank)
     }
 
+    fn operator_costs(&self) -> Vec<f32> {
+        self.task
+            .operators
+            .iter()
+            .map(|operator| self.action_cost.resolve(operator.cost) as f32)
+            .collect()
+    }
+
+    fn tokens(&self) -> &crate::token::TokenTable {
+        self.tokens.get_or_init(|| {
+            crate::token::TokenTable::new(
+                self.task,
+                &self.base_relaxed.cost,
+                &self.effect_requirements,
+                &self.operator_costs(),
+            )
+        })
+    }
+
+    fn lmcut(&self) -> &Result<FdrLmCut, LmCutBuildError> {
+        self.lmcut
+            .get_or_init(|| FdrLmCut::new(self.task, self.action_cost))
+    }
+
+    fn compiled(&self) -> &crate::cl_relax::CompiledRelaxation {
+        self.compiled.get_or_init(|| {
+            crate::cl_relax::CompiledRelaxation::new(
+                self.task,
+                &self.effect_requirements,
+                self.action_cost,
+            )
+        })
+    }
+
     /// The compiled relaxation's estimate for this plan; see [`crate::cl_relax`].
     /// Each committed step becomes a zero-cost action needing its
     /// preconditions and, for every causal link into it, the link's producer
@@ -3529,7 +3911,7 @@ impl<'a> Planner<'a> {
                 .insert(plan.id, Rc::new(support));
             return Some(estimate);
         }
-        self.compiled.evaluate(&self.compiled_steps(plan))
+        self.compiled().evaluate(&self.compiled_steps(plan))
     }
 
     fn compiled_support_pass(
@@ -3538,9 +3920,9 @@ impl<'a> Planner<'a> {
     ) -> Option<(crate::cl_relax::Estimate, crate::cl_relax::Support)> {
         let queries: Vec<usize> = plan
             .open_conditions()
-            .map(|open| self.compiled.encode(open.condition))
+            .map(|open| self.compiled().encode(open.condition))
             .collect();
-        self.compiled
+        self.compiled()
             .evaluate_support(&self.compiled_steps(plan), &queries)
     }
 
@@ -3565,6 +3947,7 @@ impl<'a> Planner<'a> {
 
     fn compiled_steps(&self, plan: &PartialPlan) -> Vec<crate::cl_relax::CompiledStep> {
         use crate::cl_relax::CompiledStep;
+        let model = self.compiled();
         let mut compiled = vec![CompiledStep::default(); plan.num_steps()];
         for link in plan.links() {
             if link.producer != INIT_ID && link.consumer != GOAL_ID {
@@ -3579,20 +3962,20 @@ impl<'a> Planner<'a> {
             let entry = &mut compiled[step.id - 1];
             entry.preconditions = self.operator_preconditions[step.operator]
                 .iter()
-                .map(|&fact| self.compiled.encode(fact))
+                .map(|&fact| model.encode(fact))
                 .collect();
             for (effect_index, effect) in operator.effects.iter().enumerate() {
                 if plan.effect_cannot_fire(self.task, step, effect_index) {
                     continue;
                 }
-                let assignment = self.compiled.encode(effect.assignment());
+                let assignment = model.encode(effect.assignment());
                 if effect.conditions.is_empty() {
                     entry.effects.push(assignment);
                 } else {
                     let conditions = effect
                         .conditions
                         .iter()
-                        .map(|&fact| self.compiled.encode(fact))
+                        .map(|&fact| model.encode(fact))
                         .collect();
                     entry.conditional_effects.push((conditions, assignment));
                 }
@@ -3616,6 +3999,7 @@ impl<'a> Planner<'a> {
             })
             .collect();
         self.landmarks
+            .get_or_init(|| self.compiled().fact_landmarks())
             .iter()
             .filter(|landmark| {
                 self.task.initial[landmark.variable] != landmark.value
@@ -3630,7 +4014,7 @@ impl<'a> Planner<'a> {
         let committed = plan.steps().filter(|_| reuse).map(|step| step.operator);
         let goals = plan.open_conditions().map(|open| open.condition);
         let lmcut = self
-            .lmcut
+            .lmcut()
             .as_ref()
             .expect("native LM-cut was validated before search");
         let mut value = lmcut.evaluate_plan(committed.clone(), goals.clone())?;
@@ -3675,7 +4059,7 @@ impl<'a> Planner<'a> {
     /// `None`: some set's goals are relaxed-unreachable, so no completion.
     fn ordered_lmcut(&self, plan: &PartialPlan) -> Option<u32> {
         let lmcut = self
-            .lmcut
+            .lmcut()
             .as_ref()
             .expect("native LM-cut was validated before search");
         let mut consumers: Vec<(usize, usize)> = Vec::new();
@@ -3729,7 +4113,7 @@ impl<'a> Planner<'a> {
                 .map(|step| step.operator)
                 .expect("an open condition's consumer is a committed step")
         };
-        let opens = self.tokens.open_cost(
+        let opens = self.tokens().open_cost(
             plan.steps(),
             |step| step.operator,
             |step, effect| !plan.effect_cannot_fire(self.task, step, effect),
@@ -3782,7 +4166,15 @@ impl<'a> Planner<'a> {
     }
 
     fn flow_estimate(&self, plan: &PartialPlan) -> f32 {
-        self.flow_estimate_with(&self.flow, plan)
+        let table = self.flow.get_or_init(|| {
+            crate::flow::FlowTable::new(
+                self.task,
+                &self.base_relaxed.cost,
+                &self.effect_requirements,
+                &self.operator_costs(),
+            )
+        });
+        self.flow_estimate_with(table, plan)
     }
 
     fn flow_estimate_with(&self, table: &crate::flow::FlowTable, plan: &PartialPlan) -> f32 {
@@ -3803,7 +4195,7 @@ impl<'a> Planner<'a> {
     }
 
     fn token_deficit(&self, plan: &PartialPlan) -> f32 {
-        self.tokens.deficit(
+        self.tokens().deficit(
             plan.steps(),
             |step| step.operator,
             |step, effect| !plan.effect_cannot_fire(self.task, step, effect),
@@ -3818,10 +4210,9 @@ impl<'a> Planner<'a> {
         let values = self.relaxed_values(plan, reuse);
         let mut estimate = AddEstimate::default();
         for open in plan.open_conditions() {
-            let cost = values.cost[open.condition.variable][open.condition.value];
-            let work = values.work[open.condition.variable][open.condition.value];
-            estimate.cost += cost;
-            estimate.work = sum_effort(estimate.work, work);
+            let value = values.get(open.condition);
+            estimate.cost += value.cost;
+            estimate.work = sum_effort(estimate.work, value.work);
         }
         estimate
     }
@@ -3868,43 +4259,16 @@ impl<'a> Planner<'a> {
         estimate
     }
 
-    fn relaxed_values<'b>(&'b self, plan: &PartialPlan, reuse: bool) -> Cow<'b, RelaxedValues> {
+    fn relaxed_values(&self, plan: &PartialPlan, reuse: bool) -> reuse_relaxation::Values<'_> {
         if !reuse {
-            return Cow::Borrowed(&self.base_relaxed);
+            return reuse_relaxation::Values::Base(&self.base_relaxed);
         }
-
-        let mut values = self.base_relaxed.clone();
-        let mut changed = false;
-        for step in plan.steps() {
-            for (index, effect) in self.task.operators[step.operator]
-                .effects
-                .iter()
-                .enumerate()
-            {
-                if plan.effect_cannot_fire(self.task, step, index) {
-                    continue;
-                }
-                if values.cost[effect.variable][effect.post] != 0.0 {
-                    values.cost[effect.variable][effect.post] = 0.0;
-                    changed = true;
-                }
-                // Reuse saves an action, but still requires a supporting link.
-                if values.work[effect.variable][effect.post] != 1 {
-                    values.work[effect.variable][effect.post] = 1;
-                    changed = true;
-                }
-            }
-        }
-        if changed {
-            saturate_relaxed_values(
-                self.task,
-                &self.effect_requirements,
-                &self.derived_supports,
-                &mut values,
-                self.action_cost,
-            );
-        }
-        Cow::Owned(values)
+        let mut values = self
+            .reuse_relaxed
+            .get_or_init(|| RefCell::new(reuse_relaxation::ReuseRelaxation::new(self)))
+            .borrow_mut();
+        values.evaluate(self, plan);
+        reuse_relaxation::Values::Reused(values)
     }
 
     /// Extracts one joint delete-relaxed support graph for every open
@@ -3966,7 +4330,8 @@ impl<'a> Planner<'a> {
             let achiever = self.base_relaxed.achiever[goal.variable][goal.value]?;
             achieved.insert(goal);
             chosen_operators.insert(achiever.operator);
-            for &requirement in &self.effect_requirements[achiever.operator][achiever.effect] {
+            for &requirement in self.effect_requirements[achiever.operator][achiever.effect].iter()
+            {
                 if !achieved.contains(&requirement) {
                     worklist.push(requirement);
                 }
@@ -4255,7 +4620,11 @@ struct FlawCandidate {
     estimate: f32,
 }
 
-fn choose_candidate(candidates: Vec<FlawCandidate>, order: OrderType) -> Option<FlawCandidate> {
+fn consider_candidate(
+    selected: &mut Option<FlawCandidate>,
+    candidate: FlawCandidate,
+    order: OrderType,
+) {
     let prefer = |left: &FlawCandidate, right: &FlawCandidate| match order {
         // Threat selection runs before open-condition selection in the literal
         // planner. LIFO commits to a threat at the shared criterion; FIFO lets
@@ -4290,16 +4659,12 @@ fn choose_candidate(candidates: Vec<FlawCandidate>, order: OrderType) -> Option<
                 || (left.estimate == right.estimate && left.recency > right.recency)
         }
     };
-    let mut selected = None;
-    for candidate in candidates {
-        if selected
-            .as_ref()
-            .is_none_or(|current| prefer(&candidate, current))
-        {
-            selected = Some(candidate);
-        }
+    if selected
+        .as_ref()
+        .is_none_or(|current| prefer(&candidate, current))
+    {
+        *selected = Some(candidate);
     }
-    selected
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -4326,7 +4691,7 @@ fn sum_effort(left: i32, right: i32) -> i32 {
 
 fn build_base_relaxed_values(
     task: &Task,
-    effect_requirements: &[Vec<Vec<Fact>>],
+    effect_requirements: &[Vec<Rc<[Fact]>>],
     derived_supports: &HashMap<Fact, Vec<Vec<Fact>>>,
     action_cost: ActionCost,
 ) -> RelaxedValues {
@@ -4367,7 +4732,7 @@ fn build_base_relaxed_values(
 
 fn saturate_relaxed_values(
     task: &Task,
-    effect_requirements: &[Vec<Vec<Fact>>],
+    effect_requirements: &[Vec<Rc<[Fact]>>],
     derived_supports: &HashMap<Fact, Vec<Vec<Fact>>>,
     values: &mut RelaxedValues,
     action_cost: ActionCost,
@@ -4378,7 +4743,7 @@ fn saturate_relaxed_values(
             for (effect_index, effect) in operator.effects.iter().enumerate() {
                 let mut cost = action_cost.resolve(operator.cost) as f32;
                 let mut work = 1i32;
-                for fact in &effect_requirements[operator_index][effect_index] {
+                for fact in effect_requirements[operator_index][effect_index].iter() {
                     cost += values.cost[fact.variable][fact.value];
                     work = sum_effort(work, values.work[fact.variable][fact.value]);
                 }
@@ -5470,6 +5835,371 @@ mod tests {
     }
 
     #[test]
+    fn flaw_selection_does_not_allocate_a_candidate_list() {
+        use crate::alloc_test::allocations_during;
+        use std::hint::black_box;
+
+        let task = travel_task();
+        let planner = Planner::new(&task);
+        let mut plan = PartialPlan::initial(&task);
+        for consumer in 1..=64 {
+            plan.orderings = plan
+                .orderings
+                .refine_with_step(
+                    Ordering::new(consumer, StepTime::AtEnd, GOAL_ID, StepTime::AtStart),
+                    consumer,
+                )
+                .unwrap();
+            plan.push_step(Step {
+                id: consumer,
+                operator: consumer % 2,
+            });
+            plan.push_open(OpenCondition {
+                consumer,
+                condition: Fact::new(0, consumer % 3),
+            });
+        }
+        for name in [
+            "UCPOP",
+            "LCFR",
+            "ZLIFO",
+            "STATIC",
+            "MC",
+            "MC-Loc",
+            "MW",
+            "MW-Loc",
+            "{o}FIFO/{n,s}LIFO",
+            "{o}R/{n,s}LIFO",
+            "{o}NEW/{n,s}LIFO",
+            "{o}REUSE/{n,s}LIFO",
+            "{o}MR/{n,s}LIFO",
+        ] {
+            let order = FlawSelectionOrder::parse(name).unwrap();
+            let (selected, allocations) =
+                allocations_during(|| black_box(planner.select_flaw(&plan, &order)));
+            assert!(matches!(selected, SelectedFlaw::Open(_)));
+            assert_eq!(allocations, 0, "flaw order {name}");
+        }
+    }
+
+    #[test]
+    fn bounded_least_refinements_matches_exhaustive_selection() {
+        use std::cmp::Reverse;
+
+        for task in [travel_task(), breaker_task(), shared_effect_task()] {
+            let planner = Planner::new(&task);
+            let mut frontier = vec![PartialPlan::initial(&task)];
+            for _ in 0..8 {
+                let mut next = Vec::new();
+                for plan in frontier {
+                    if plan.complete(&task) {
+                        continue;
+                    }
+                    for name in ["LCFR", "LCFR-Loc", "{n,s,o}0LR/{n,s,o}1LR/{n,s,o}LR"] {
+                        let order = FlawSelectionOrder::parse(name).unwrap();
+                        let local = plan.open_conditions().next().map(|open| open.consumer);
+                        let expected = order
+                            .criteria()
+                            .iter()
+                            .find_map(|criterion| {
+                                let threats =
+                                    plan.threats.iter().enumerate().map(|(index, threat)| {
+                                        let count = planner.threat_refinement_count(
+                                            &plan,
+                                            threat,
+                                            planner.confrontations(&plan, threat).len(),
+                                        );
+                                        (
+                                            (count, false, Reverse(index)),
+                                            SelectedFlaw::Threat(*threat),
+                                        )
+                                    });
+                                let opens = plan
+                                    .open_conditions()
+                                    .enumerate()
+                                    .filter(|(_, open)| {
+                                        planner.open_matches(criterion, &plan, open, local)
+                                    })
+                                    .map(|(position, open)| {
+                                        let count =
+                                            planner.open_refinement_count_reference(&plan, open);
+                                        let index = plan.num_open_conditions - 1 - position;
+                                        (
+                                            (count, true, Reverse(index)),
+                                            SelectedFlaw::Open(open.clone()),
+                                        )
+                                    });
+                                threats
+                                    .chain(opens)
+                                    .filter(|(key, _)| key.0 <= criterion.max_refinements)
+                                    .min_by_key(|(key, _)| *key)
+                                    .map(|(_, flaw)| flaw)
+                            })
+                            .unwrap();
+                        let actual = planner.select_flaw(&plan, &order);
+                        match (&actual, &expected) {
+                            (SelectedFlaw::Open(a), SelectedFlaw::Open(b)) => assert_eq!(a, b),
+                            (SelectedFlaw::Threat(a), SelectedFlaw::Threat(b)) => assert_eq!(a, b),
+                            _ => panic!("{name}: {actual:?} != {expected:?}"),
+                        }
+                        next.extend(planner.refine_selected(&plan, &actual));
+                    }
+                }
+                frontier = next.into_iter().take(64).collect();
+            }
+        }
+    }
+
+    // Original forward scan with independent link lookups and exhaustive
+    // supporter counts. Keep it as an oracle for traversal and recency ties.
+    fn reference_selected_flaw(
+        planner: &Planner<'_>,
+        plan: &PartialPlan,
+        order: &FlawSelectionOrder,
+    ) -> SelectedFlaw {
+        let local = plan.open_conditions().next().map(|open| open.consumer);
+        for criterion in order.criteria() {
+            let mut selected = None;
+            let relaxed = matches!(
+                criterion.order,
+                OrderType::Lc | OrderType::Mc | OrderType::Lw | OrderType::Mw
+            )
+            .then(|| planner.relaxed_values(plan, criterion.reuse));
+            if criterion.non_separable || criterion.separable {
+                for (index, threat) in plan.threats.iter().enumerate() {
+                    if plan.threat_covered(threat) {
+                        continue;
+                    }
+                    let confrontations = planner.confrontations(plan, threat).len();
+                    if !((criterion.non_separable && criterion.separable)
+                        || (criterion.separable && confrontations > 0)
+                        || (criterion.non_separable && confrontations == 0))
+                    {
+                        continue;
+                    }
+                    let refinements = planner.threat_refinement_count(plan, threat, confrontations);
+                    if refinements <= criterion.max_refinements {
+                        consider_candidate(
+                            &mut selected,
+                            FlawCandidate {
+                                flaw: SelectedFlaw::Threat(*threat),
+                                is_threat: true,
+                                refinements,
+                                recency: index,
+                                has_new: false,
+                                has_reuse: false,
+                                estimate: 0.0,
+                            },
+                            criterion.order,
+                        );
+                    }
+                }
+            }
+            for (position, open) in plan.open_conditions().enumerate() {
+                if !planner.open_matches(criterion, plan, open, local) {
+                    continue;
+                }
+                let refinements = planner.open_refinement_count_reference(plan, open);
+                if refinements > criterion.max_refinements {
+                    continue;
+                }
+                let estimate = relaxed.as_ref().map_or(0.0, |values| {
+                    let estimate = values.get(open.condition);
+                    match criterion.order {
+                        OrderType::Lw | OrderType::Mw => estimate.work as f32,
+                        _ => estimate.cost,
+                    }
+                });
+                consider_candidate(
+                    &mut selected,
+                    FlawCandidate {
+                        flaw: SelectedFlaw::Open(open.clone()),
+                        is_threat: false,
+                        refinements,
+                        recency: plan.num_open_conditions - 1 - position,
+                        has_new: criterion.order == OrderType::New
+                            && (planner.achievers.contains_key(&open.condition)
+                                || planner.derived_supports.contains_key(&open.condition)),
+                        has_reuse: criterion.order == OrderType::Reuse
+                            && planner.has_reuse(plan, open),
+                        estimate,
+                    },
+                    criterion.order,
+                );
+            }
+            if let Some(candidate) = selected {
+                return candidate.flaw;
+            }
+        }
+        assert!(!plan.disjunctions.is_empty());
+        SelectedFlaw::Disjunction(0)
+    }
+
+    #[test]
+    fn threat_retention_and_selection_preserve_order_and_sharing_across_link_gaps() {
+        use crate::alloc_test::allocations_during;
+
+        let task = Task {
+            variables: ["target", "guard"]
+                .map(|name| Variable {
+                    name: name.into(),
+                    values: vec!["off".into(), "on".into()],
+                })
+                .into(),
+            initial: vec![0, 0],
+            goals: vec![],
+            operators: vec![
+                Operator {
+                    name: "conditional-switch".into(),
+                    prevail: vec![],
+                    effects: vec![
+                        Effect {
+                            variable: 0,
+                            pre: None,
+                            post: 1,
+                            conditions: vec![Fact::new(1, 0)],
+                        };
+                        2
+                    ],
+                    cost: 1,
+                },
+                Operator {
+                    name: "consume".into(),
+                    prevail: vec![Fact::new(0, 0)],
+                    effects: vec![],
+                    cost: 1,
+                },
+            ],
+            axioms: vec![],
+            mutex_groups: vec![],
+        };
+        let mut orderings = Rc::new(BinaryOrderings::new());
+        for id in 1..=5 {
+            orderings = orderings
+                .refine_with_step(
+                    Ordering::new(id, StepTime::AtEnd, GOAL_ID, StepTime::AtStart),
+                    id,
+                )
+                .unwrap();
+        }
+        let mut parent = PartialPlan::assemble(
+            (1..=5)
+                .map(|id| Step {
+                    id,
+                    operator: usize::from(id >= 3),
+                })
+                .collect(),
+            [3, GOAL_ID, 4, 5]
+                .map(|consumer| CausalLink {
+                    producer: INIT_ID,
+                    consumer,
+                    condition: Fact::new(usize::from(consumer == GOAL_ID), 0),
+                    effect: None,
+                })
+                .into(),
+            vec![],
+            orderings,
+            vec![],
+            5,
+            6,
+        );
+        let planner = Planner::new(&task);
+        parent.threats = Rc::new(parent.rediscover_threats(&task));
+        assert_eq!(parent.threats.len(), 12);
+        for mask in 0..64 {
+            for guard in 0..3 {
+                let mut child = parent.clone();
+                for consumer in 3..=5 {
+                    for step in 1..=2 {
+                        if mask & (1 << (2 * (consumer - 3) + step - 1)) != 0 {
+                            child.orderings = child
+                                .orderings
+                                .refine(Ordering::new(
+                                    consumer,
+                                    StepTime::AtEnd,
+                                    step,
+                                    StepTime::AtStart,
+                                ))
+                                .unwrap();
+                        }
+                    }
+                }
+                if guard == 1 {
+                    child.suppress_effect(1, 0);
+                } else if guard == 2 {
+                    child.push_open(OpenCondition {
+                        consumer: 2,
+                        condition: Fact::new(1, 1),
+                    });
+                }
+                let expected = child.rediscover_threats(&task);
+                let (_, allocations) = allocations_during(|| child.retain_active_threats(&task));
+                assert_eq!(*child.threats, expected, "mask {mask}, guard {guard}");
+                if expected == *parent.threats {
+                    assert!(Rc::ptr_eq(&child.threats, &parent.threats));
+                    assert_eq!(allocations, 0);
+                } else {
+                    assert!(!Rc::ptr_eq(&child.threats, &parent.threats));
+                }
+                assert_eq!(parent.threats.len(), 12);
+                for covered in [false, true] {
+                    let mut selected_plan = child.clone();
+                    if covered {
+                        selected_plan.disjunctions = Rc::new(
+                            selected_plan
+                                .threats
+                                .iter()
+                                .map(|t| {
+                                    let link = selected_plan.threatened_link(t);
+                                    OrderingDisjunction {
+                                        threat: (t.link, t.step, t.effect),
+                                        promote: (link.consumer, t.step),
+                                        demote: (t.step, link.producer),
+                                    }
+                                })
+                                .collect(),
+                        );
+                    }
+                    if selected_plan.complete(&task) {
+                        continue;
+                    }
+                    for name in [
+                        "UCPOP",
+                        "ZLIFO",
+                        "LCFR",
+                        "LCFR-Loc",
+                        "STATIC",
+                        "MC-Loc",
+                        "MW-Loc",
+                        "{n,s,o}FIFO",
+                        "{n,s,o}R",
+                        "{o}NEW/{n,s}LIFO",
+                        "{o}REUSE/{n,s}LIFO",
+                        "{n,s,o}MR",
+                        "{n,s}LR/{o}LC_add",
+                        "{n,s}LR/{o}MC_addr",
+                        "{n,s}LR/{o}LW_add",
+                        "{n,s}LR/{o}MW_addr",
+                        "{s}LIFO/{n,o}LIFO",
+                        "{n}FIFO/{s,o}FIFO",
+                        "{n,s,o}0LR/{n,s,o}1LR/{n,s,o}LR",
+                    ] {
+                        let order = FlawSelectionOrder::parse(name).unwrap();
+                        let expected = reference_selected_flaw(&planner, &selected_plan, &order);
+                        let actual = planner.select_flaw(&selected_plan, &order);
+                        match (&actual, &expected) {
+                            (SelectedFlaw::Threat(a), SelectedFlaw::Threat(b)) => assert_eq!(a, b),
+                            (SelectedFlaw::Open(a), SelectedFlaw::Open(b)) => assert_eq!(a, b),
+                            (SelectedFlaw::Disjunction(a), SelectedFlaw::Disjunction(b)) => assert_eq!(a, b),
+                            _ => panic!("{name}, mask {mask}, guard {guard}, covered {covered}: {actual:?} != {expected:?}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn queues_and_lazy_reranking_use_exact_plan_ids() {
         let task = travel_task();
         let planner = Planner::new(&task);
@@ -5679,6 +6409,305 @@ mod tests {
         assert_eq!(solution.operators, vec![0, 1]);
         assert_eq!(solution.plan.cost(), 2);
         assert!(stats.supporter_forced > 0);
+    }
+
+    #[test]
+    fn flat_achiever_table_preserves_lookup_order_and_pruned_presence() {
+        use crate::alloc_test::allocations_during;
+
+        let mut task = breaker_task();
+        let duplicate = task.operators[1].effects[1].clone();
+        task.operators[1].effects.push(duplicate);
+        let mut expected: HashMap<Fact, Vec<Achiever>> = HashMap::new();
+        for (operator, action) in task.operators.iter().enumerate() {
+            for (effect, assignment) in action.effects.iter().enumerate() {
+                expected
+                    .entry(assignment.assignment())
+                    .or_default()
+                    .push(Achiever { operator, effect });
+            }
+        }
+        let (mut table, allocations) = allocations_during(|| AchieverTable::new(&task));
+        // Allocation count is independent of the number of facts and lists;
+        // the flattened entries also reserve no spare per-list capacity.
+        assert!(allocations <= 3);
+        assert_eq!(table.entries.capacity(), table.entries.len());
+        for stage in 0..4 {
+            for (variable, values) in task.variables.iter().enumerate() {
+                for value in 0..=values.values.len() {
+                    let fact = Fact::new(variable, value);
+                    assert_eq!(table.get(&fact), expected.get(&fact).map(Vec::as_slice));
+                    assert_eq!(table.contains_key(&fact), expected.contains_key(&fact));
+                }
+            }
+            for fact in [
+                Fact::new(task.variables.len(), 0),
+                Fact::new(usize::MAX, usize::MAX),
+            ] {
+                assert!(table.get(&fact).is_none());
+            }
+            let keep = |a: &Achiever| match stage {
+                0 => a.effect != 1,
+                1 => a.operator != 2,
+                _ => false,
+            };
+            let before: usize = expected.values().map(Vec::len).sum();
+            for values in expected.values_mut() {
+                values.retain(keep);
+            }
+            let after: usize = expected.values().map(Vec::len).sum();
+            assert_eq!(table.retain(keep), before - after);
+            assert_eq!(table.entries.len(), after);
+        }
+        assert!(table.entries.is_empty());
+        assert!(table.contains_key(&Fact::new(0, 0)));
+        assert!(!table.contains_key(&Fact::new(3, 0)));
+
+        task.operators.clear();
+        let empty = AchieverTable::new(&task);
+        assert!(!empty.contains_key(&Fact::new(0, 0)));
+        task.variables.clear();
+        assert!(AchieverTable::new(&task).get(&Fact::new(0, 0)).is_none());
+    }
+
+    #[test]
+    fn reuse_index_preserves_ordering_guards_suppression_and_count_caps() {
+        let task = breaker_task();
+        let mut plan = PartialPlan::initial(&task);
+        for id in 1..=72 {
+            plan.orderings = plan
+                .orderings
+                .refine_with_step(
+                    Ordering::new(id, StepTime::AtEnd, GOAL_ID, StepTime::AtStart),
+                    id,
+                )
+                .unwrap();
+            plan.push_step(Step {
+                id,
+                operator: (id - 1) % 3,
+            });
+            if id % 6 == 2 {
+                plan.suppress_effect(id, 1);
+            } else if id % 6 == 5 {
+                plan.push_open(OpenCondition {
+                    consumer: id,
+                    condition: Fact::new(2, 1),
+                });
+            }
+        }
+        for after in [2, 5, 8, 11, 14, 17] {
+            plan.orderings = plan
+                .orderings
+                .refine(Ordering::new(32, StepTime::AtEnd, after, StepTime::AtStart))
+                .unwrap();
+        }
+        for prune in ["", "supporters"] {
+            let planner = Planner::new(&task)
+                .with_pruning(crate::pruning::PruneOptions::parse(prune).unwrap());
+            let steps = SupportSteps::new(&plan);
+            let open = OpenCondition {
+                consumer: GOAL_ID,
+                condition: Fact::new(0, 0),
+            };
+            planner.open_refinement_count_up_to(&plan, &open, 2, Some(&steps));
+            assert!(steps.sorted.get().is_none());
+            planner.open_refinement_count_up_to(&plan, &open, i32::MAX, Some(&steps));
+            assert!(
+                steps.sorted.get().is_none(),
+                "first long count uses the chain"
+            );
+            planner.open_refinement_count_up_to(&plan, &open, i32::MAX, Some(&steps));
+            assert_eq!(steps.sorted.get().unwrap().steps.len(), 72);
+            for consumer in [INIT_ID, GOAL_ID, 1, 32, 72] {
+                for (variable, values) in task.variables.iter().enumerate() {
+                    for value in 0..values.values.len() {
+                        let open = OpenCondition {
+                            consumer,
+                            condition: Fact::new(variable, value),
+                        };
+                        let expected = planner.open_refinement_count_reference(&plan, &open);
+                        for cap in [1, 2, 3, 8, i32::MAX] {
+                            assert_eq!(
+                                planner.count_open_supporters(&plan, &open, cap, Some(&steps)),
+                                expected.min(cap)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_supporter_counts_match_full_scan_with_repeated_and_pruned_effects() {
+        let mut task = travel_task();
+        for index in 0..32 {
+            let mut operator = task.operators[index % 2].clone();
+            if index % 4 == 0 {
+                operator.effects.push(operator.effects[0].clone());
+            }
+            task.operators.push(operator);
+        }
+        let mut plan = PartialPlan::initial(&task);
+        for occurrence in 0..3 * task.operators.len() {
+            let id = occurrence + 1;
+            let operator = occurrence % task.operators.len();
+            plan.orderings = plan
+                .orderings
+                .refine_with_step(
+                    Ordering::new(id, StepTime::AtEnd, GOAL_ID, StepTime::AtStart),
+                    id,
+                )
+                .unwrap();
+            plan.push_step(Step { id, operator });
+        }
+        let mut planner = Planner::new(&task);
+        let support_steps = SupportSteps::new(&plan);
+        for pruned in [false, true] {
+            if pruned {
+                planner
+                    .achievers
+                    .retain(|a| a.operator % 3 != 1 && a.effect == 0);
+            }
+            for value in 0..3 {
+                let open = OpenCondition {
+                    consumer: GOAL_ID,
+                    condition: Fact::new(0, value),
+                };
+                let expected = planner.open_refinement_count_reference(&plan, &open);
+                for cap in [1, 2, 32, i32::MAX] {
+                    for steps in [None, Some(&support_steps)] {
+                        assert_eq!(
+                            planner.count_open_supporters(&plan, &open, cap, steps),
+                            expected.min(cap),
+                            "value={value}, cap={cap}, pruned={pruned}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reuse_lookup_preserves_collisions_dense_effects_pruning_and_child_order() {
+        for dense in [false, true] {
+            let mut task = breaker_task();
+            task.variables.resize(65, task.variables[0].clone());
+            task.initial.resize(65, 0);
+            let mut collision = task.operators[0].clone();
+            for effect in &mut collision.effects {
+                effect.variable = 64;
+            }
+            task.operators.push(collision);
+            let mut empty = task.operators[0].clone();
+            empty.effects.clear();
+            task.operators.push(empty);
+            for index in 0..32 {
+                task.operators.push(task.operators[index % 3].clone());
+            }
+            if dense {
+                let effect = task.operators[3].effects[0].clone();
+                task.operators[3].effects.resize(65, effect);
+            }
+            let mut plan = PartialPlan::initial(&task);
+            for id in 1..=40 {
+                let operator = (id - 1) % 5;
+                plan.orderings = plan
+                    .orderings
+                    .refine_with_step(
+                        Ordering::new(id, StepTime::AtEnd, GOAL_ID, StepTime::AtStart),
+                        id,
+                    )
+                    .unwrap();
+                plan.push_step(Step { id, operator });
+                if id % 10 == 2 {
+                    plan.suppress_effect(id, 1);
+                } else if operator == 1 {
+                    plan.push_open(OpenCondition {
+                        consumer: id,
+                        condition: Fact::new(2, 1),
+                    });
+                }
+            }
+            plan.orderings = plan
+                .orderings
+                .refine(Ordering::new(20, StepTime::AtEnd, 1, StepTime::AtStart))
+                .unwrap();
+            let mut planner = Planner::new(&task);
+            for pruned in [false, true] {
+                if pruned {
+                    planner
+                        .achievers
+                        .retain(|a| a.operator != 0 && a.effect == 0);
+                }
+                for variable in [0, 1, 2, 3, 64] {
+                    for value in 0..2 {
+                        for consumer in [GOAL_ID, 1, 20, 40] {
+                            let open = OpenCondition {
+                                consumer,
+                                condition: Fact::new(variable, value),
+                            };
+                            let mut plan = plan.clone();
+                            plan.push_open(open.clone());
+                            let steps = SupportSteps::new(&plan);
+                            let achievers = planner.achievers.get(&open.condition).unwrap_or(&[]);
+                            let candidates: Vec<_> = plan
+                                .steps()
+                                .flat_map(|step| {
+                                    achievers.iter().filter_map(move |achiever| {
+                                        (achiever.operator == step.operator)
+                                            .then_some((step, achiever.effect))
+                                    })
+                                })
+                                .filter(|&(step, effect)| {
+                                    plan.orderings.possibly_before(
+                                        step.id,
+                                        StepTime::AtEnd,
+                                        consumer,
+                                        StepTime::AtStart,
+                                    ) && !plan.effect_cannot_fire(&task, step, effect)
+                                })
+                                .collect();
+                            assert_eq!(
+                                planner.has_reuse(&plan, &open),
+                                task.initial[variable] == value || !candidates.is_empty()
+                            );
+                            let expected: Vec<_> = candidates
+                                .into_iter()
+                                .filter_map(|(step, effect)| {
+                                    planner.support(
+                                        &plan,
+                                        &open,
+                                        step.id,
+                                        Some(effect),
+                                        &task.operators[step.operator].effects[effect].conditions,
+                                        consumer,
+                                    )
+                                })
+                                .map(|child| *child.links().next().unwrap())
+                                .collect();
+                            let actual: Vec<_> = planner
+                                .resolve_open(&plan, open.clone())
+                                .iter()
+                                .filter(|child| child.num_steps() == plan.num_steps())
+                                .map(|child| *child.links().next().unwrap())
+                                .filter(|link| link.producer != INIT_ID)
+                                .collect();
+                            assert_eq!(actual, expected, "dense={dense}, pruned={pruned}");
+                            let count = planner.open_refinement_count_reference(&plan, &open);
+                            for cap in [1, 2, 8, i32::MAX] {
+                                for index in [None, Some(&steps)] {
+                                    assert_eq!(
+                                        planner.count_open_supporters(&plan, &open, cap, index),
+                                        count.min(cap)
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -6079,6 +7108,101 @@ mod tests {
             axioms: vec![],
             mutex_groups: vec![],
         }
+    }
+
+    #[test]
+    fn heuristic_models_are_built_only_when_selected() {
+        let mut task = shared_effect_task();
+        task.operators[0].cost = 7;
+        let loaded = |planner: &Planner<'_>| {
+            [
+                planner.tokens.get().is_some(),
+                planner.flow.get().is_some(),
+                planner.lmcut.get().is_some(),
+                planner.compiled.get().is_some(),
+                planner.landmarks.get().is_some(),
+            ]
+        };
+        for action_cost in [ActionCost::Task, ActionCost::Unit] {
+            for (heuristic, expected) in [
+                ("ADD", [false, false, false, false, false]),
+                ("ADDR", [false, false, false, false, false]),
+                ("TADD", [true, false, false, false, false]),
+                ("TADD2", [true, false, false, false, false]),
+                ("FLOW", [false, true, false, false, false]),
+                ("HYB", [true, true, false, false, false]),
+                ("LMCUT", [false, false, true, false, false]),
+                ("LMCUTR", [false, false, true, false, false]),
+                ("CLADD", [false, false, false, true, false]),
+                ("CLFF", [false, false, false, true, false]),
+                ("LM", [false, false, false, true, true]),
+            ] {
+                let planner = Planner::with_action_cost(&task, action_cost);
+                assert_eq!(loaded(&planner), [false; 5]);
+                let params = Parameters {
+                    heuristic: Heuristic::parse(heuristic).unwrap(),
+                    action_cost,
+                    search_limits: vec![1_000],
+                    ..Parameters::default()
+                };
+                planner.validate_params(&params).unwrap();
+                // LM-cut's task restrictions must still be checked before search.
+                assert_eq!(loaded(&planner), [false, false, expected[2], false, false]);
+                let (outcome, _) = planner.solve(&params, None);
+                let Outcome::Solved(solution) = outcome else {
+                    panic!("{heuristic} did not solve the task");
+                };
+                assert_eq!(solution.operators, vec![0]);
+                assert_eq!(solution.plan.cost(), action_cost.resolve(7));
+                assert_eq!(loaded(&planner), expected, "{heuristic}");
+            }
+        }
+    }
+
+    #[test]
+    fn shared_effect_requirements_preserve_guards_and_order() {
+        let mut task = shared_effect_task();
+        for name in ["guard-a", "guard-b"] {
+            task.variables.push(Variable {
+                name: name.into(),
+                values: vec!["off".into(), "on".into()],
+            });
+            task.initial.push(0);
+        }
+        let operator = &mut task.operators[0];
+        for conditions in [
+            vec![Fact::new(0, 0)], // Already an operator precondition.
+            vec![Fact::new(2, 0), Fact::new(3, 0), Fact::new(2, 0)],
+            vec![Fact::new(2, 0), Fact::new(3, 0)],
+            vec![Fact::new(3, 0), Fact::new(2, 0)], // Same set, different order.
+            vec![Fact::new(2, 1)],                  // A different guard must stay distinct.
+        ] {
+            operator.effects.push(Effect {
+                conditions,
+                ..operator.effects[0].clone()
+            });
+        }
+        let planner = Planner::new(&task);
+        let preconditions = &planner.operator_preconditions[0];
+        let requirements = &planner.effect_requirements[0];
+        for (effect, required) in task.operators[0].effects.iter().zip(requirements) {
+            // Compare with the previous, unshared construction rule.
+            let mut expected = task.operators[0].preconditions();
+            for &condition in &effect.conditions {
+                if !expected.contains(&condition) {
+                    expected.push(condition);
+                }
+            }
+            assert_eq!(required.as_ref(), expected);
+        }
+        for required in &requirements[..3] {
+            assert!(Rc::ptr_eq(preconditions, required));
+        }
+        assert!(Rc::ptr_eq(&requirements[3], &requirements[4]));
+        assert!(!Rc::ptr_eq(&requirements[3], &requirements[5]));
+        assert!(!Rc::ptr_eq(&requirements[3], &requirements[6]));
+        assert_eq!(planner.base_relaxed.cost[0][1], 1.0);
+        assert_eq!(planner.base_relaxed.work[0][1], 3);
     }
 
     #[test]
@@ -6583,6 +7707,192 @@ mod tests {
     }
 
     #[test]
+    fn unconditional_threat_path_preserves_guards_dominance_and_existing_entries() {
+        let mut task = breaker_task();
+        task.operators[1].effects = vec![
+            Effect {
+                conditions: vec![],
+                variable: 0,
+                pre: None,
+                post: 0,
+            },
+            Effect {
+                conditions: vec![Fact::new(2, 0)],
+                variable: 0,
+                pre: None,
+                post: 0,
+            },
+            Effect {
+                conditions: vec![],
+                variable: 0,
+                pre: None,
+                post: 1,
+            },
+            Effect {
+                conditions: vec![],
+                variable: 1,
+                pre: None,
+                post: 1,
+            },
+        ];
+        for rotation in 0..4 {
+            for mask in 0..16 {
+                for placement in 0..5 {
+                    let mut plan = PartialPlan::initial(&task);
+                    for id in 1..=3 {
+                        plan.orderings = plan
+                            .orderings
+                            .refine_with_step(
+                                Ordering::new(INIT_ID, StepTime::AtEnd, id, StepTime::AtStart),
+                                id,
+                            )
+                            .unwrap();
+                        plan.push_step(Step {
+                            id,
+                            operator: usize::from(id == 2),
+                        });
+                    }
+                    plan.positive_threats = mask & 1 != 0;
+                    plan.edelete =
+                        (mask & 2 != 0).then(|| Rc::new(crate::cutset::FactMutexes::new(&task)));
+                    if mask & 4 != 0 {
+                        plan.suppress_effect(2, 0);
+                    }
+                    if mask & 8 != 0 {
+                        plan.push_open(OpenCondition {
+                            consumer: 2,
+                            condition: Fact::new(2, 1),
+                        });
+                    }
+                    if placement == 1 || placement == 2 {
+                        let (before, after) = if placement == 1 { (2, 1) } else { (3, 2) };
+                        plan.orderings = plan
+                            .orderings
+                            .refine(Ordering::new(
+                                before,
+                                StepTime::AtEnd,
+                                after,
+                                StepTime::AtStart,
+                            ))
+                            .unwrap();
+                    }
+                    let link = CausalLink {
+                        producer: if placement == 3 { 2 } else { 1 },
+                        consumer: if placement == 4 { 2 } else { 3 },
+                        condition: Fact::new(0, 1),
+                        effect: Some(0),
+                    };
+                    plan.push_link(link);
+                    // Collection appends to discoveries for previous pairs.
+                    let prefix = Threat {
+                        step: 1,
+                        effect: 0,
+                        link: 1,
+                    };
+                    let mut actual = vec![prefix];
+                    plan.collect_link_threats(
+                        &task,
+                        &Step { id: 2, operator: 1 },
+                        &link,
+                        0,
+                        &mut actual,
+                    );
+                    let mut expected = vec![prefix];
+                    expected.extend(
+                        plan.rediscover_threats(&task)
+                            .into_iter()
+                            .filter(|threat| threat.step == 2),
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "rotation={rotation} mask={mask} placement={placement}"
+                    );
+                }
+            }
+            task.operators[1].effects.rotate_left(1);
+        }
+    }
+
+    #[test]
+    fn threat_variable_filter_preserves_collisions_positive_and_edelete_threats() {
+        let mut task = Task {
+            variables: (0..66)
+                .map(|v| Variable {
+                    name: format!("v{v}"),
+                    values: vec!["off".into(), "on".into()],
+                })
+                .collect(),
+            initial: vec![0; 66],
+            goals: vec![Fact::new(64, 1)],
+            operators: (0..66)
+                .map(|variable| Operator {
+                    name: format!("set{variable}"),
+                    prevail: vec![],
+                    effects: vec![Effect {
+                        conditions: vec![],
+                        variable,
+                        pre: None,
+                        post: 0,
+                    }],
+                    cost: 1,
+                })
+                .collect(),
+            mutex_groups: vec![vec![Fact::new(3, 0), Fact::new(64, 1)]],
+            axioms: vec![],
+        };
+        task.operators.push(Operator {
+            name: "precondition-only".into(),
+            prevail: vec![Fact::new(64, 0)],
+            effects: vec![],
+            cost: 1,
+        });
+        let signatures = effect_variable_signatures(&task);
+        assert_eq!(signatures[0], signatures[64]);
+        assert_eq!(signatures[66], 0);
+        let mut initial = PartialPlan::initial(&task);
+        for operator in 0..task.operators.len() {
+            let id = operator + 1;
+            initial.orderings = initial
+                .orderings
+                .refine_with_step(
+                    Ordering::new(id, StepTime::AtEnd, GOAL_ID, StepTime::AtStart),
+                    id,
+                )
+                .unwrap();
+            initial.push_step(Step { id, operator });
+        }
+        for value in 0..2 {
+            for positive in [false, true] {
+                for edelete in [false, true] {
+                    let mut plan = initial.clone();
+                    plan.positive_threats = positive;
+                    plan.edelete = edelete.then(|| Rc::new(crate::cutset::FactMutexes::new(&task)));
+                    plan.push_link(CausalLink {
+                        producer: INIT_ID,
+                        consumer: GOAL_ID,
+                        condition: Fact::new(64, value),
+                        effect: None,
+                    });
+                    let mut by_step = plan.clone();
+                    plan.add_link_threats(&task, &signatures, 0);
+                    for id in 1..=task.operators.len() {
+                        by_step.add_step_threats(&task, &signatures, id);
+                    }
+                    let expected = plan.rediscover_threats(&task);
+                    assert_eq!(plan.threats(&task), expected);
+                    assert_eq!(by_step.threats(&task), expected);
+                    let count = match (value, edelete) {
+                        (1, true) => 3,
+                        (1, false) => 1,
+                        _ => usize::from(positive),
+                    };
+                    assert_eq!(expected.len(), count);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn unavoidable_threats_dominate_only_within_the_same_step_and_link() {
         let mut task = breaker_task();
         // A conditional threat precedes two unavoidable assignments in effect
@@ -6599,8 +7909,8 @@ mod tests {
         plan.edelete = Some(Rc::new(crate::cutset::FactMutexes::new(&task)));
         plan.threats = Rc::new(Vec::new());
         let mut by_step = plan.clone();
-        plan.add_link_threats(&task, 0);
-        by_step.add_step_threats(&task, 2);
+        plan.add_link_threats(&task, &effect_variable_signatures(&task), 0);
+        by_step.add_step_threats(&task, &effect_variable_signatures(&task), 2);
         let expected = vec![Threat {
             step: 2,
             effect: 2,
@@ -6618,7 +7928,7 @@ mod tests {
         task.operators[1].effects.truncate(2);
         task.operators[1].prevail = vec![Fact::new(0, 0)];
         plan.threats = Rc::new(Vec::new());
-        plan.add_link_threats(&task, 0);
+        plan.add_link_threats(&task, &effect_variable_signatures(&task), 0);
         assert_eq!(
             *plan.threats,
             vec![Threat {
@@ -6633,7 +7943,7 @@ mod tests {
         // conditional effect and its confrontation alternative must survive.
         task.operators[1].prevail = vec![Fact::new(0, 1)];
         plan.threats = Rc::new(Vec::new());
-        plan.add_link_threats(&task, 0);
+        plan.add_link_threats(&task, &effect_variable_signatures(&task), 0);
         assert_eq!(plan.threats[0].effect, 1);
         let children = Planner::new(&task).resolve_threat(&plan, &plan.threats[0]);
         assert_eq!(children.len(), 1);
@@ -6685,7 +7995,7 @@ mod tests {
             4,
         );
         plan.edelete = Some(Rc::new(crate::cutset::FactMutexes::new(&task)));
-        plan.add_step_threats(&task, 2);
+        plan.add_step_threats(&task, &effect_variable_signatures(&task), 2);
         assert_eq!(plan.threats(&task), plan.rediscover_threats(&task));
         assert_eq!(plan.threats.len(), 1);
         assert_eq!(plan.threats[0].effect, 0);
@@ -6794,7 +8104,7 @@ mod tests {
             3,
             4,
         );
-        plan.add_step_threats(&task, 2);
+        plan.add_step_threats(&task, &effect_variable_signatures(&task), 2);
         assert_eq!(
             plan.threats.len(),
             3,

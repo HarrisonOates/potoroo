@@ -12,7 +12,7 @@ use crate::terms::Variable;
 
 /// Temporal annotation for an effect. For the classical subset only
 /// [`AtEnd`](EffectTime::AtEnd) is produced.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EffectTime {
     AtStart,
     AtEnd,

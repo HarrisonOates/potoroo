@@ -69,7 +69,7 @@ impl<T: PartialEq + Clone> Chain<T> {
     /// suffix after the removed element. If `x` is not present the elements
     /// are unchanged and the original chain is shared.
     pub fn remove(self: &Rc<Self>, x: &T) -> Option<Rc<Chain<T>>> {
-        let mut prefix = Vec::new();
+        let mut prefix = smallvec::SmallVec::<[T; 8]>::new();
         let mut current = Some(self.as_ref());
         while let Some(node) = current {
             if node.head == *x {

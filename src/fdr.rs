@@ -533,14 +533,14 @@ pub struct ParseError {
 }
 
 struct Lines<'a> {
-    lines: Vec<&'a str>,
+    lines: std::str::Lines<'a>,
     position: usize,
 }
 
 impl<'a> Lines<'a> {
     fn new(input: &'a str) -> Self {
         Lines {
-            lines: input.lines().collect(),
+            lines: input.lines(),
             position: 0,
         }
     }
@@ -550,7 +550,7 @@ impl<'a> Lines<'a> {
     }
 
     fn next(&mut self, what: &str) -> Result<&'a str, ParseError> {
-        let Some(line) = self.lines.get(self.position) else {
+        let Some(line) = self.lines.next() else {
             return Err(self.error(format!("expected {what}, found end of input")));
         };
         self.position += 1;
@@ -596,8 +596,8 @@ impl<'a> Lines<'a> {
     }
 
     fn remaining_nonempty(&self) -> Option<&'a str> {
-        self.lines[self.position..]
-            .iter()
+        self.lines
+            .clone()
             .map(|line| line.trim())
             .find(|line| !line.is_empty())
     }
@@ -613,6 +613,28 @@ impl<'a> Lines<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_reader_streams_without_allocating_and_preserves_error_positions() {
+        let input = "value\r\n".repeat(100_000);
+        let (mut lines, allocations) = crate::alloc_test::allocations_during(|| Lines::new(&input));
+        assert_eq!(allocations, 0);
+        for _ in 0..100_000 {
+            assert_eq!(lines.next("value").unwrap(), "value");
+        }
+        assert_eq!(lines.next("missing").unwrap_err().line, 100_000);
+        assert!(lines.remaining_nonempty().is_none());
+
+        let mut lines = Lines::new(" first \r\n\n  unexpected \n\n");
+        assert_eq!(lines.next("first").unwrap(), "first");
+        assert_eq!(lines.remaining_nonempty(), Some("unexpected"));
+        assert_eq!(lines.next("blank").unwrap(), "");
+        let error = lines.marker("expected").unwrap_err();
+        assert_eq!(error.line, 3);
+        assert!(error.message.contains("unexpected"));
+        assert!(lines.remaining_nonempty().is_none());
+        assert_eq!(Lines::new("").next("value").unwrap_err().line, 1);
+    }
 
     const THREE_LOCATION_TASK: &str = "begin_version
 3

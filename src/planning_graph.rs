@@ -4,21 +4,23 @@
 //! domain's instantiated action schemas, iterating to a fixpoint over the
 //! additive cost/work values of every reachable ground literal.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use crate::action::ActionSchema;
-use crate::bindings::{AtomPattern, Bindings, TypeContext};
-use crate::chain;
+use crate::bindings::{AtomPattern, AtomPatternKey, Bindings, TypeContext};
+use crate::chain::{self, Chain};
 use crate::effect::Effect;
 use crate::fasthash::{FastMap, FastSet};
-use crate::formula::{Atom, Formula, Literal};
+use crate::flaws::OpenCondition;
+use crate::formula::{Atom, Formula, Literal, LiteralRef};
 use crate::instantiate::{
     instantiate_effect, instantiate_formula, instantiate_formula_expanded, precondition_consistent,
     quantified_variables, resolve,
 };
 use crate::params::ActionCost;
-use crate::plan::{Plan, StepAction, INIT_ID};
+use crate::plan::{Plan, Step, StepAction, INIT_ID};
 use crate::predicates::{Predicate, PredicateTable};
 use crate::terms::{Object, Term, Variable};
 use crate::types::Type;
@@ -231,6 +233,28 @@ fn group_by_predicate<'a>(
     (table, index)
 }
 
+/// ADD ignores orderings and causal links. Threat refinements often share all
+/// of its inputs, so keep a bounded direct-mapped cache of the exact sum. Weak
+/// references prevent address reuse without retaining any search histories.
+/// Steps are part of the key because they determine variable types.
+struct AddPlanValue {
+    bindings: Weak<Bindings>,
+    steps: Option<Weak<Chain<Step>>>,
+    open_conds: Option<Weak<Chain<OpenCondition>>>,
+    value: (f32, i32),
+}
+
+struct GroundLiteralValue {
+    formula: Weak<Formula>,
+    value: HeuristicValue,
+}
+
+#[derive(Default)]
+struct PatternValues {
+    values: FastMap<(Predicate, AtomPatternKey), HeuristicValue>,
+    key_bytes: usize,
+}
+
 pub struct PlanningGraph {
     atom_values: FastMap<Atom, HeuristicValue>,
     negation_values: FastMap<Atom, HeuristicValue>,
@@ -254,9 +278,69 @@ pub struct PlanningGraph {
     /// so collecting them on demand meant an allocation and a deep atom clone
     /// per candidate, almost all of it thrown away.
     action_pre_atoms: Vec<Vec<Atom>>,
+    add_plan_values: RefCell<Vec<Option<AddPlanValue>>>,
+    positive_pattern_values: RefCell<PatternValues>,
+    ground_pattern_probe: RefCell<Atom>,
+    ground_literal_values: RefCell<Vec<Option<GroundLiteralValue>>>,
 }
 
 impl PlanningGraph {
+    /// Exact ADD cost/work totals, preserving the original left-to-right
+    /// floating-point accumulation and saturation. ADDR must not use this:
+    /// its reuse test also depends on the plan's orderings.
+    pub(crate) fn additive_plan_value(
+        &self,
+        predicates: &PredicateTable,
+        ctx: &TypeContext,
+        plan: &Plan,
+    ) -> (f32, i32) {
+        let bindings = Rc::as_ptr(&plan.bindings);
+        let steps = plan.steps.as_ref().map(Rc::as_ptr);
+        let opens = plan.open_conds.as_ref().map(Rc::as_ptr);
+        let hash = (bindings as usize >> 4)
+            ^ (steps.map_or(0, |p| p as usize) >> 4).rotate_left(7)
+            ^ (opens.map_or(0, |p| p as usize) >> 4).rotate_left(17);
+        let slot = (hash as u64).wrapping_mul(0x517cc1b727220a95) >> 56;
+        let mut cache = self.add_plan_values.borrow_mut();
+        if cache.is_empty() {
+            cache.resize_with(256, || None);
+        }
+        let entry = &mut cache[slot as usize];
+        if let Some(entry) = entry {
+            if entry.bindings.as_ptr() == bindings
+                && entry.steps.as_ref().map(Weak::as_ptr) == steps
+                && entry.open_conds.as_ref().map(Weak::as_ptr) == opens
+            {
+                return entry.value;
+            }
+        }
+        let mut cost = 0.0f32;
+        let mut work = 0i32;
+        for oc in chain::iter(plan.open_conds()) {
+            let (v, _) = shared_formula_value(
+                self,
+                predicates,
+                ctx,
+                plan,
+                &oc.condition,
+                oc.step_id,
+                false,
+            );
+            cost += v.add_cost();
+            work = sum(work, v.add_work());
+            if cost >= i32::MAX as f32 && work == i32::MAX {
+                break;
+            }
+        }
+        *entry = Some(AddPlanValue {
+            bindings: Rc::downgrade(&plan.bindings),
+            steps: plan.steps.as_ref().map(Rc::downgrade),
+            open_conds: plan.open_conds.as_ref().map(Rc::downgrade),
+            value: (cost, work),
+        });
+        (cost, work)
+    }
+
     /// Builds the relaxed planning graph from `init_action` (which carries the
     /// init atoms as positive effects) and the ground action instantiations.
     pub fn build(
@@ -277,6 +361,13 @@ impl PlanningGraph {
             actions: Vec::new(),
             pos_achievers: FastMap::default(),
             action_pre_atoms: Vec::new(),
+            add_plan_values: RefCell::new(Vec::new()),
+            positive_pattern_values: RefCell::new(PatternValues::default()),
+            ground_pattern_probe: RefCell::new(Atom {
+                predicate: Predicate(0),
+                terms: Vec::new(),
+            }),
+            ground_literal_values: RefCell::new(Vec::new()),
         };
 
         // Add initial conditions at level 0 (heuristics.cc:471-485).
@@ -467,6 +558,13 @@ impl PlanningGraph {
             actions: Vec::new(),
             pos_achievers: FastMap::default(),
             action_pre_atoms: Vec::new(),
+            add_plan_values: RefCell::new(Vec::new()),
+            positive_pattern_values: RefCell::new(PatternValues::default()),
+            ground_pattern_probe: RefCell::new(Atom {
+                predicate: Predicate(0),
+                terms: Vec::new(),
+            }),
+            ground_literal_values: RefCell::new(Vec::new()),
         };
 
         // Initialise level 0 from the init atoms.
@@ -866,6 +964,32 @@ impl PlanningGraph {
         }
     }
 
+    /// Fully resolved patterns need a temporary atom only for the hash lookup.
+    /// Reuse its terms between probes, but do not retain an unusually large
+    /// predicate's allocation for the rest of the search.
+    fn ground_pattern_value(
+        &self,
+        predicate: Predicate,
+        pattern: &AtomPattern,
+        negative: bool,
+    ) -> HeuristicValue {
+        debug_assert!(pattern.is_fully_bound());
+        let mut probe = self.ground_pattern_probe.borrow_mut();
+        probe.predicate = predicate;
+        pattern.copy_object_terms(&mut probe.terms);
+        // The bindings-free lookups neither resolve patterns nor borrow the
+        // probe, so this borrow cannot be reentered.
+        let value = if negative {
+            self.heuristic_value_negation(&probe, 0, None)
+        } else {
+            self.heuristic_value_atom(&probe, 0, None)
+        };
+        if probe.terms.capacity() > 256 {
+            probe.terms = Vec::new();
+        }
+        value
+    }
+
     /// Minimum value over the reachable ground atoms `pattern` admits. Split out
     /// of [`PlanningGraph::heuristic_value_atom`] so [`Self::heuristic_value_negation`]
     /// can reuse an already-resolved pattern instead of resolving it twice.
@@ -877,13 +1001,22 @@ impl PlanningGraph {
         b: &Bindings,
         pattern: &mut AtomPattern,
     ) -> HeuristicValue {
-        if let Some(terms) = pattern.object_terms() {
-            // Fully bound: a single hash lookup decides it.
-            let ground = Atom {
-                predicate: atom.predicate,
-                terms,
-            };
-            return self.heuristic_value_atom(&ground, 0, None);
+        if pattern.is_fully_bound() {
+            return self.ground_pattern_value(atom.predicate, pattern, false);
+        }
+        // Different steps and binding histories often admit exactly the same
+        // ground tuples. Cache only larger relations, where avoiding the scan
+        // repays forming a canonical key. Types, repeated variables, exclusions
+        // and inequalities all participate in that key.
+        let key = self
+            .predicate_atoms
+            .get(&atom.predicate)
+            .filter(|atoms| atoms.len() >= 32)
+            .map(|_| (atom.predicate, pattern.table_cache_key()));
+        if let Some(key) = &key {
+            if let Some(value) = self.positive_pattern_values.borrow().values.get(key) {
+                return *value;
+            }
         }
         let mut value = HeuristicValue::INFINITE;
         self.for_each_match(
@@ -897,6 +1030,18 @@ impl PlanningGraph {
                 !value.zero()
             },
         );
+        if let Some(key) = key {
+            let bytes = key.1.storage_bytes();
+            if bytes <= 64 * 1024 {
+                let mut cache = self.positive_pattern_values.borrow_mut();
+                if cache.values.len() >= 256 || cache.key_bytes + bytes > 64 * 1024 {
+                    cache.values.clear();
+                    cache.key_bytes = 0;
+                }
+                cache.key_bytes += bytes;
+                cache.values.insert(key, value);
+            }
+        }
         value
     }
 
@@ -941,19 +1086,8 @@ impl PlanningGraph {
                 {
                     return HeuristicValue::ZERO;
                 }
-                if let Some(terms) = pattern.object_terms() {
-                    // Fully bound: read the cost of achieving the negation.
-                    let ground = Atom {
-                        predicate: atom.predicate,
-                        terms,
-                    };
-                    return if let Some(value) = self.negation_values.get(&ground) {
-                        *value
-                    } else if self.init_atoms.contains(&ground) {
-                        HeuristicValue::INFINITE
-                    } else {
-                        HeuristicValue::ZERO_COST_UNIT_WORK
-                    };
+                if pattern.is_fully_bound() {
+                    return self.ground_pattern_value(atom.predicate, &pattern, true);
                 }
                 let mut value = HeuristicValue::INFINITE;
                 self.for_each_match(
@@ -1087,6 +1221,53 @@ pub fn formula_heuristic_value(
     }
 }
 
+/// A ground literal's bindings-aware ADD value is independent of the plan and
+/// step. Cache shared formulas by weak identity to avoid repeatedly hashing
+/// their terms without retaining discarded formulas or search histories.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn shared_formula_value(
+    pg: &PlanningGraph,
+    predicates: &PredicateTable,
+    ctx: &TypeContext,
+    plan: &Plan,
+    formula: &Rc<Formula>,
+    step_id: usize,
+    reuse: bool,
+) -> (HeuristicValue, HeuristicValue) {
+    // Most lifted literals are unbound. Bypass the cache before hashing their
+    // identities; ground literals can share the same value in either mode.
+    let ground_literal = !reuse
+        && matches!(formula.as_ref(), Formula::Atom(atom) | Formula::Negation(atom) if atom.ground());
+    if ground_literal {
+        let pointer = Rc::as_ptr(formula);
+        let slot =
+            (((pointer as usize >> 4) as u64).wrapping_mul(0x517cc1b727220a95) >> 56) as usize;
+        let mut cache = pg.ground_literal_values.borrow_mut();
+        if let Some(Some(entry)) = cache.get(slot) {
+            if entry.formula.as_ptr() == pointer {
+                return (entry.value, entry.value);
+            }
+        }
+        let (value, _) = formula_heuristic_value(
+            pg,
+            predicates,
+            formula,
+            step_id,
+            Some((ctx, &plan.bindings)),
+        );
+        if cache.is_empty() {
+            cache.resize_with(256, || None);
+        }
+        cache[slot] = Some(GroundLiteralValue {
+            formula: Rc::downgrade(formula),
+            value,
+        });
+        return (value, value);
+    }
+    formula_value(pg, predicates, ctx, plan, formula, step_id, reuse)
+}
+
 /// The reuse-aware formula value used by `Heuristic::plan_rank`. When `reuse`
 /// is set, a non-static literal that an existing ordered-before step already
 /// achieves is valued at zero cost / unit work.
@@ -1105,12 +1286,12 @@ pub fn formula_value(
         match formula {
             Formula::Atom(_) | Formula::Negation(_) => {
                 let literal = match formula {
-                    Formula::Atom(a) => Literal::Atom(a.clone()),
-                    Formula::Negation(a) => Literal::Negation(a.clone()),
+                    Formula::Atom(a) => LiteralRef::Atom(a),
+                    Formula::Negation(a) => LiteralRef::Negation(a),
                     _ => unreachable!(),
                 };
                 // when == AT_START for all classical open conditions.
-                if let Some(v) = reuse_literal(predicates, ctx, plan, &literal, step_id) {
+                if let Some(v) = reuse_literal(predicates, ctx, plan, literal, step_id) {
                     return v;
                 }
                 // Fall through to the planning-graph value.
@@ -1365,7 +1546,7 @@ fn reuse_literal(
     predicates: &PredicateTable,
     ctx: &TypeContext,
     plan: &Plan,
-    literal: &Literal,
+    literal: LiteralRef<'_>,
     step_id: usize,
 ) -> Option<(HeuristicValue, HeuristicValue)> {
     use crate::orderings::StepTime;
@@ -1385,8 +1566,11 @@ fn reuse_literal(
                 if plan.orderings.possibly_before(step.id, et, step_id, gt) {
                     // typeid match: positive vs positive, negative vs negative.
                     if effect_same_sign(literal, e) {
-                        let elit = Literal::from_effect(e);
-                        if plan.bindings.unify(ctx, literal, step_id, &elit, step.id) {
+                        let elit = (&e.literal).into();
+                        if plan
+                            .bindings
+                            .unify_ref(ctx, literal, step_id, elit, step.id)
+                        {
                             // when == AT_START (!= AT_END): hs = ZERO_COST_UNIT_WORK.
                             return Some((
                                 HeuristicValue::ZERO_COST_UNIT_WORK,
@@ -1401,7 +1585,7 @@ fn reuse_literal(
     None
 }
 
-fn effect_same_sign(literal: &Literal, effect: &Effect) -> bool {
+fn effect_same_sign(literal: LiteralRef<'_>, effect: &Effect) -> bool {
     literal.negative() == effect.literal.negative()
 }
 
@@ -2212,6 +2396,293 @@ mod tests {
     use crate::params::Parameters;
     use crate::parser::{lower_domain, lower_problem, read_pddl, ParsedUnit};
     use crate::search::{plan, Outcome, SearchContext};
+    use std::fs;
+
+    #[test]
+    fn bound_pattern_probes_reuse_storage_and_preserve_negative_values() {
+        use crate::bindings::Binding;
+
+        let ParsedUnit::Domain(d) = read_pddl(
+            "(define (domain probes) (:requirements :strips :negative-preconditions)
+             (:predicates (p ?x) (q ?x ?y) (flag))
+             (:action change :parameters (?x ?y) :precondition (and)
+              :effect (and (p ?x) (not (p ?y)) (q ?x ?y))))",
+        )
+        .unwrap() else {
+            unreachable!()
+        };
+        let domain = lower_domain(&d).unwrap();
+        let ParsedUnit::Problem(p) = read_pddl(
+            "(define (problem p) (:domain probes) (:objects a b)
+             (:init (p a) (q b a) (flag)) (:goal (q a b)))",
+        )
+        .unwrap() else {
+            unreachable!()
+        };
+        let problem = lower_problem(&p, &domain).unwrap();
+        let params = Parameters::default();
+        let ctx = SearchContext::new(&domain, &problem, &params);
+        let pg = ctx.planning_graph();
+        let types = ctx.type_ctx();
+        let empty = Bindings::empty();
+        for _ in 0..2 {
+            for (name, objects) in [
+                ("q", vec!["a", "b"]),
+                ("p", vec!["a"]),
+                ("flag", vec![]),
+                ("p", vec!["b"]),
+                ("q", vec!["b", "a"]),
+                ("q", vec!["b", "b"]),
+            ] {
+                let ground = Atom {
+                    predicate: domain.predicates.find_predicate(name).unwrap(),
+                    terms: objects
+                        .iter()
+                        .map(|name| {
+                            Term::Object(
+                                problem
+                                    .objects
+                                    .find_object(Some(&domain.constants), name)
+                                    .unwrap(),
+                            )
+                        })
+                        .collect(),
+                };
+                let lifted = Atom {
+                    predicate: ground.predicate,
+                    terms: (0..objects.len())
+                        .map(|i| Term::Variable(Variable(i as u32)))
+                        .collect(),
+                };
+                let pins: Vec<_> = ground
+                    .terms
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &term)| Binding::new(Variable(i as u32), 1, term, 0, true))
+                    .collect();
+                let bound = empty.add(&types, &pins, false).unwrap();
+                let expected = (
+                    pg.heuristic_value_atom(&ground, 0, Some((&types, &empty))),
+                    pg.heuristic_value_negation(&ground, 0, Some((&types, &empty))),
+                );
+                let evaluate = || {
+                    (
+                        pg.heuristic_value_atom(&lifted, 1, Some((&types, &bound))),
+                        pg.heuristic_value_negation(&lifted, 1, Some((&types, &bound))),
+                    )
+                };
+                assert_eq!(evaluate(), expected); // Warm lookup indexes and the probe.
+                let (actual, allocations) = crate::alloc_test::allocations_during(evaluate);
+                assert_eq!(actual, expected);
+                assert_eq!(allocations, 0);
+            }
+        }
+        // An unusually large probe may allocate, but must release that buffer.
+        let terms = vec![Term::Object(Object(0)); 257];
+        let pattern = empty.resolve_pattern(&types, &terms, 0);
+        assert_eq!(
+            pg.ground_pattern_value(Predicate(u32::MAX), &pattern, false),
+            HeuristicValue::INFINITE
+        );
+        assert_eq!(pg.ground_pattern_probe.borrow().terms.capacity(), 0);
+    }
+
+    #[test]
+    fn pattern_value_cache_distinguishes_binding_constraints() {
+        use crate::bindings::Binding;
+
+        let ParsedUnit::Domain(d) = read_pddl(
+            "(define (domain patterns) (:requirements :strips)
+             (:predicates (p ?x ?y))
+             (:action make :parameters (?x ?y) :precondition (and) :effect (p ?x ?y)))",
+        )
+        .unwrap() else {
+            unreachable!()
+        };
+        let domain = lower_domain(&d).unwrap();
+        let objects = (0..40)
+            .map(|i| format!("o{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let ParsedUnit::Problem(p) = read_pddl(&format!(
+            "(define (problem p) (:domain patterns) (:objects {objects})
+             (:init (p o0 o0)) (:goal (p o1 o1)))"
+        ))
+        .unwrap() else {
+            unreachable!()
+        };
+        let problem = lower_problem(&p, &domain).unwrap();
+        let params = Parameters::default();
+        let ctx = SearchContext::new(&domain, &problem, &params);
+        let pg = ctx.planning_graph();
+        let types = ctx.type_ctx();
+        let predicate = domain.predicates.find_predicate("p").unwrap();
+        let o0 = problem
+            .objects
+            .find_object(Some(&domain.constants), "o0")
+            .unwrap();
+        let atom = Atom {
+            predicate,
+            terms: vec![Term::Variable(Variable(0)), Term::Variable(Variable(1))],
+        };
+        let empty = Bindings::empty();
+        let unequal = empty
+            .add(
+                &types,
+                &[Binding::new(
+                    Variable(0),
+                    1,
+                    Term::Variable(Variable(1)),
+                    1,
+                    false,
+                )],
+                false,
+            )
+            .unwrap();
+        let excluded = empty
+            .add(
+                &types,
+                &[Binding::new(Variable(0), 1, Term::Object(o0), 0, false)],
+                false,
+            )
+            .unwrap();
+        let bound = empty
+            .add(
+                &types,
+                &[Binding::new(Variable(0), 1, Term::Object(o0), 0, true)],
+                false,
+            )
+            .unwrap();
+        let equal = empty
+            .add(
+                &types,
+                &[Binding::new(
+                    Variable(0),
+                    1,
+                    Term::Variable(Variable(1)),
+                    1,
+                    true,
+                )],
+                false,
+            )
+            .unwrap();
+        for _ in 0..3 {
+            for (bindings, cost) in [
+                (&empty, 0.0),
+                (&unequal, 1.0),
+                (&excluded, 1.0),
+                (&bound, 0.0),
+                (&equal, 0.0),
+            ] {
+                let mut pattern = bindings.resolve_pattern(&types, &atom.terms, 1);
+                let mut expected = HeuristicValue::INFINITE;
+                pg.for_each_match(
+                    Relation::Positive,
+                    predicate,
+                    &types,
+                    &mut pattern,
+                    |candidate| unifies(&types, bindings, &atom, 1, candidate),
+                    |candidate| {
+                        expected = hv_min(expected, pg.heuristic_value_atom(candidate, 0, None));
+                        !expected.zero()
+                    },
+                );
+                assert_eq!(expected.add_cost(), cost);
+                assert_eq!(
+                    pg.heuristic_value_atom(&atom, 1, Some((&types, bindings))),
+                    expected
+                );
+            }
+        }
+        assert_eq!(pg.positive_pattern_values.borrow().values.len(), 5);
+    }
+
+    #[test]
+    fn cached_add_totals_match_fresh_evaluation_across_refinement_branches() {
+        use crate::chain;
+        use crate::plan::Plan;
+        use crate::planning_graph::formula_value;
+
+        // Threat repairs preserve ADD's inputs, while links, new steps and binding
+        // restrictions change them. Traverse siblings as well as descendants, and
+        // exercise all three totals so cost/work cannot be interchanged.
+        for (domain_file, problem_file, ground_actions) in [
+            (
+                "examples/blocks-world-domain.pddl",
+                "examples/sussman-anomaly.pddl",
+            ),
+            ("examples/gripper-domain.pddl", "examples/gripper-4.pddl"),
+        ]
+        .into_iter()
+        .flat_map(|(domain, problem)| [(domain, problem, false), (domain, problem, true)])
+        {
+            let ParsedUnit::Domain(d) =
+                read_pddl(&fs::read_to_string(domain_file).unwrap()).unwrap()
+            else {
+                unreachable!()
+            };
+            let domain = lower_domain(&d).unwrap();
+            let ParsedUnit::Problem(p) =
+                read_pddl(&fs::read_to_string(problem_file).unwrap()).unwrap()
+            else {
+                unreachable!()
+            };
+            let problem = lower_problem(&p, &domain).unwrap();
+            let params = Parameters {
+                ground_actions,
+                heuristic: Heuristic::parse("ADD/ADD_COST/ADD_WORK").unwrap(),
+                ..Parameters::default()
+            };
+            let ctx = SearchContext::new(&domain, &problem, &params);
+            let pg = ctx.planning_graph();
+            let mut plans =
+                std::collections::VecDeque::from([Plan::make_initial_plan(&ctx).unwrap()]);
+            for serial in 0..1000 {
+                let Some(plan) = plans.pop_front() else { break };
+                ctx.register_plan(&plan);
+                plan.id.set(serial);
+                let mut cost = 0.0f32;
+                let mut work = 0i32;
+                for oc in chain::iter(plan.open_conds()) {
+                    let (v, _) = formula_value(
+                        &pg,
+                        &domain.predicates,
+                        &ctx.type_ctx(),
+                        &plan,
+                        &oc.condition,
+                        oc.step_id,
+                        false,
+                    );
+                    cost += v.add_cost();
+                    work = work.saturating_add(v.add_work());
+                }
+                let cost = if cost < i32::MAX as f32 {
+                    cost
+                } else {
+                    f32::INFINITY
+                };
+                let work = if work < i32::MAX {
+                    work as f32
+                } else {
+                    f32::INFINITY
+                };
+                let expected = vec![plan.cost() as f32 + cost, cost, work];
+                assert_eq!(plan.rank(&ctx), expected);
+                assert_eq!(plan.rank(&ctx), expected, "cached repeat");
+                if !plan.complete() {
+                    let mut children = Vec::new();
+                    plan.refinements(&ctx, &mut children);
+                    for child in children {
+                        ctx.register_plan(&child);
+                        child.rank(&ctx);
+                        plans.push_back(child);
+                    }
+                    ctx.register_plan(&plan);
+                    assert_eq!(plan.rank(&ctx), expected, "parent after siblings");
+                }
+            }
+        }
+    }
 
     fn shared_achiever_task() -> (crate::domain::Domain, crate::problem::Problem) {
         let ParsedUnit::Domain(parsed) = read_pddl(
@@ -2237,6 +2708,117 @@ mod tests {
         };
         let problem = lower_problem(&parsed, &domain).unwrap();
         (domain, problem)
+    }
+
+    #[test]
+    fn shared_ground_values_preserve_semantics_without_retaining_formulas() {
+        use crate::bindings::Binding;
+        use crate::plan::GOAL_ID;
+
+        let (domain, problem) = shared_achiever_task();
+        let params = Parameters {
+            ground_actions: true,
+            ..Parameters::default()
+        };
+        let ctx = SearchContext::new(&domain, &problem, &params);
+        let pg = ctx.planning_graph();
+        let plan = Plan::make_initial_plan(&ctx).unwrap();
+        let types = ctx.type_ctx();
+        let p = domain.predicates.find_predicate("p").unwrap();
+        let ready = domain.predicates.find_predicate("ready").unwrap();
+        let a = problem
+            .objects
+            .find_object(Some(&domain.constants), "a")
+            .unwrap();
+        let b = problem
+            .objects
+            .find_object(Some(&domain.constants), "b")
+            .unwrap();
+        // More live identities than cache slots, including initially true,
+        // reachable, unreachable and initially false literals of both signs.
+        let formulas: Vec<_> = (0..768)
+            .map(|i| {
+                let atom = Atom {
+                    predicate: if i % 3 == 0 { ready } else { p },
+                    terms: vec![Term::Object(if i % 2 == 0 { a } else { b })],
+                };
+                Rc::new(if i % 4 < 2 {
+                    Formula::Atom(atom)
+                } else {
+                    Formula::Negation(atom)
+                })
+            })
+            .collect();
+        for _ in 0..2 {
+            for formula in &formulas {
+                for reuse in [false, true] {
+                    let expected = formula_value(
+                        &pg,
+                        &domain.predicates,
+                        &types,
+                        &plan,
+                        formula,
+                        GOAL_ID,
+                        reuse,
+                    );
+                    let evaluate = || {
+                        shared_formula_value(
+                            &pg,
+                            &domain.predicates,
+                            &types,
+                            &plan,
+                            formula,
+                            GOAL_ID,
+                            reuse,
+                        )
+                    };
+                    assert_eq!(evaluate(), expected);
+                    let (actual, allocations) = crate::alloc_test::allocations_during(evaluate);
+                    assert_eq!(actual, expected);
+                    assert_eq!(allocations, 0);
+                }
+            }
+        }
+        assert_eq!(pg.ground_literal_values.borrow().len(), 256);
+        let weak = Rc::downgrade(formulas.last().unwrap());
+        drop(formulas);
+        assert!(weak.upgrade().is_none());
+
+        // A formula that still contains variables must keep consulting the
+        // current binding snapshot, even when its identity is unchanged.
+        let lifted = Rc::new(Formula::Atom(Atom {
+            predicate: p,
+            terms: vec![Term::Variable(Variable(0))],
+        }));
+        for object in [a, b, a] {
+            let bindings = plan
+                .bindings
+                .add(
+                    &types,
+                    &[Binding::new(Variable(0), 1, Term::Object(object), 0, true)],
+                    false,
+                )
+                .unwrap();
+            let bound = plan.clone().with_bindings(bindings);
+            assert_eq!(
+                shared_formula_value(&pg, &domain.predicates, &types, &bound, &lifted, 1, false),
+                formula_value(&pg, &domain.predicates, &types, &bound, &lifted, 1, false),
+            );
+        }
+        // Rc mutation with a live weak cache key must not reuse the old value.
+        let mut formula = Rc::new(Formula::Atom(Atom {
+            predicate: p,
+            terms: vec![Term::Object(a)],
+        }));
+        shared_formula_value(&pg, &domain.predicates, &types, &plan, &formula, 1, false);
+        *Rc::make_mut(&mut formula) = Formula::Negation(Atom {
+            predicate: p,
+            terms: vec![Term::Object(a)],
+        });
+        assert_eq!(
+            shared_formula_value(&pg, &domain.predicates, &types, &plan, &formula, 1, false),
+            formula_value(&pg, &domain.predicates, &types, &plan, &formula, 1, false),
+        );
     }
 
     #[test]

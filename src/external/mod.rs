@@ -421,12 +421,15 @@ pub fn run_fd_translate(domain_pddl: &str, problem_pddl: &str) -> Result<String,
         std::fs::File::create(&problem_path)?.write_all(problem_pddl.as_bytes())?;
     }
     // Run the translator module directly to avoid a second Python startup.
+    // Share immutable grounded literals and avoid repeated cyclic-GC scans
+    // in its large, short-lived object graph. The helper is embedded so the
+    // installed binary needs no Python files from this repository.
     // Fall back to the driver when the module cannot be located.
     let path = fd_path();
     let direct = translate_package_dir().map(|pkg| {
         std::process::Command::new(python_path())
-            .arg("-m")
-            .arg("fast_downward.translate")
+            .arg("-c")
+            .arg(include_str!("translate.py"))
             .arg(&domain_path)
             .arg(&problem_path)
             .arg("--sas-file")
@@ -687,6 +690,102 @@ New best heuristic value for lmcut: 5
     fn unrelated_output_fails_to_parse() {
         let out = "Parsing...\nDone.\n";
         assert_eq!(parse_initial_h(out, FdHeuristic::Ff), None);
+    }
+
+    #[test]
+    fn compact_translation_shares_only_immutable_literals_if_available() {
+        let Some(package) = translate_package_dir() else {
+            eprintln!("skipping: Fast Downward translator package not available");
+            return;
+        };
+        let output = std::process::Command::new(python_path())
+            .arg("-c")
+            .arg(include_str!("translate_tests.py"))
+            .arg(include_str!("translate.py"))
+            .env("PYTHONPATH", package)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn direct_translation_preserves_sas_if_available() {
+        let Some(package) = translate_package_dir() else {
+            eprintln!("skipping: Fast Downward translator package not available");
+            return;
+        };
+        // Exercise quantifiers, conditional effects, negative preconditions
+        // and costs as well as the usual STRIPS input. Literal sharing and
+        // collection policy must not change SAS data or operator order.
+        let domain = "(define (domain gc-check) (:requirements :adl :typing :action-costs)
+            (:types item) (:predicates (ready ?x - item) (done ?x - item))
+            (:functions (total-cost))
+            (:action finish :parameters (?x - item)
+              :precondition (and (ready ?x) (not (done ?x)))
+              :effect (and (not (ready ?x))
+                (forall (?y - item) (when (ready ?y) (done ?y)))
+                (increase (total-cost) 3))))";
+        let problem = "(define (problem gc-check-p) (:domain gc-check)
+            (:objects a b - item) (:init (ready a) (ready b) (= (total-cost) 0))
+            (:goal (forall (?x - item) (done ?x))) (:metric minimize (total-cost)))";
+        let task = assert_direct_translation_matches(&package, domain, problem);
+        assert!(!task.operators.is_empty());
+
+        let domain = "(define (domain derived-check)
+            (:requirements :adl :typing :derived-predicates)
+            (:types node) (:predicates (edge ?x ?y - node) (reach ?x ?y - node) (open ?x - node))
+            (:derived (reach ?x ?y - node)
+                (or (edge ?x ?y) (exists (?z - node) (and (edge ?x ?z) (reach ?z ?y)))))
+            (:action connect :parameters (?x ?y - node)
+                :precondition (and (open ?x) (not (edge ?x ?y)))
+                :effect (and (edge ?x ?y) (not (open ?x)))))";
+        for (init, goal) in [
+            ("(open b) (edge a b)", "(reach a c)"),
+            ("(open b) (edge a b)", "(reach a b)"),
+            ("", "(reach a c)"),
+        ] {
+            let problem = format!(
+                "(define (problem derived-check-p) (:domain derived-check)
+                 (:objects a b c - node) (:init {init}) (:goal {goal}))"
+            );
+            assert_direct_translation_matches(&package, domain, &problem);
+        }
+    }
+
+    fn assert_direct_translation_matches(
+        package: &std::path::Path,
+        domain: &str,
+        problem: &str,
+    ) -> crate::fdr::Task {
+        let dir = create_unique_tmp_dir().unwrap();
+        std::fs::write(dir.join("domain.pddl"), domain).unwrap();
+        std::fs::write(dir.join("problem.pddl"), problem).unwrap();
+        let output = std::process::Command::new(python_path())
+            .args([
+                "-m",
+                "fast_downward.translate",
+                "domain.pddl",
+                "problem.pddl",
+            ])
+            .env("PYTHONPATH", package)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let reference = std::fs::read_to_string(dir.join("output.sas"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let reference = reference.unwrap();
+        let actual = run_fd_translate(domain, problem).unwrap();
+        assert_eq!(actual, reference);
+        crate::fdr::Task::parse(&actual).unwrap()
     }
 
     #[test]

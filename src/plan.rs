@@ -8,6 +8,7 @@
 //! produces zero or more child plans. Refinement order and plan-id assignment
 //! are deterministic because they determine which optimal plan A* returns.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -15,7 +16,7 @@ use crate::bindings::{Binding, Bindings, StepVarTypes};
 use crate::chain::{self, Chain};
 use crate::effect::Effect;
 use crate::flaws::{Flaw, FormulaTime, OpenCondition, Unsafe};
-use crate::formula::{Atom, Formula, Literal};
+use crate::formula::{Atom, Formula, Literal, LiteralRef};
 use crate::orderings::{BinaryOrderings, Ordering, StepTime};
 use crate::rank::Rank;
 use crate::search::SearchContext;
@@ -68,11 +69,8 @@ impl PartialEq for Step {
 
 /// A causal link `from_id --condition--> to_id`.
 ///
-/// The condition is shared rather than owned because a `Link` is copied far
-/// more often than it is created: every threat against it holds one, and
-/// removing a resolved threat from the chain clones each `Unsafe` ahead of it.
-/// Owning the literal made each of those copies allocate the condition atom's
-/// term vector.
+/// Conditions are shared when a link is copied. Threats refer to the stored
+/// link through [`LinkRef`], including when their persistent chain is copied.
 #[derive(Debug, Clone)]
 pub struct Link {
     pub from_id: usize,
@@ -88,6 +86,27 @@ impl PartialEq for Link {
             && self.to_id == other.to_id
             && self.condition == other.condition
             && self.condition_time == other.condition_time
+    }
+}
+
+/// A threat's reference to a link already stored in the plan's persistent
+/// history. Links are never removed, so retaining this node retains no history
+/// beyond what the threatened plan already owns. Copying a threat needs one
+/// pointer instead of another copy of the link's endpoints and condition.
+#[derive(Debug, Clone)]
+pub struct LinkRef(Rc<Chain<Link>>);
+
+impl std::ops::Deref for LinkRef {
+    type Target = Link;
+
+    fn deref(&self) -> &Link {
+        &self.0.head
+    }
+}
+
+impl PartialEq for LinkRef {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0) || self.0.head == other.0.head
     }
 }
 
@@ -344,7 +363,7 @@ impl Plan {
 
     fn handle_unsafe(&self, ctx: &SearchContext, plans: &mut Vec<Rc<Plan>>, unsafe_: &Unsafe) {
         let link = &unsafe_.link;
-        let mut unifier: Vec<Binding> = Vec::new();
+        let mut unifier = smallvec::SmallVec::<[Binding; 4]>::new();
         let placement_admits = unsafe_
             .effect
             .threat_possible(&self.bindings, unsafe_.step_id)
@@ -423,27 +442,15 @@ impl Plan {
         ctx: &SearchContext,
         unsafe_: &Unsafe,
         unifier: &[Binding],
-    ) -> Rc<Formula> {
+    ) -> Option<Rc<Formula>> {
         // Build the disjunction of inequalities that would separate the threat.
-        let mut goal = Rc::new(Formula::False);
-        for subst in unifier {
-            if !unsafe_.effect.parameters.contains(&subst.var) {
-                let g = make_inequality(subst.var, subst.var_id, subst.term, subst.term_id);
-                // For variable!=variable the C++ checks consistency; objects are
-                // always consistent to add as a separation goal.
-                let consistent = match g.as_ref() {
-                    Formula::Inequality { .. } => self.bindings.consistent_with_inequality(
-                        subst.var,
-                        subst.var_id,
-                        subst.term,
-                        subst.term_id,
-                    ),
-                    _ => true,
-                };
-                if consistent {
-                    goal = Formula::or(goal, g);
-                }
-            }
+        let mut goal = None;
+        for subst in self.separation_bindings(unsafe_, unifier) {
+            let g = make_inequality(subst.var, subst.var_id, subst.term, subst.term_id);
+            goal = Some(match goal {
+                Some(previous) => Formula::or(previous, g),
+                None => g,
+            });
         }
         // The strengthened guard includes cancellation by a same-step add.
         // Confrontation may therefore resolve a delete by equating its arguments
@@ -466,9 +473,28 @@ impl Plan {
                 let body = effect_cond.substitute(&subst).negation();
                 Rc::new(Formula::Forall { params, body })
             };
-            goal = Formula::or(goal, cond_goal);
+            goal = Some(match goal {
+                Some(previous) => Formula::or(previous, cond_goal),
+                None => cond_goal,
+            });
         }
         goal
+    }
+
+    fn separation_bindings<'a>(
+        &'a self,
+        unsafe_: &'a Unsafe,
+        unifier: &'a [Binding],
+    ) -> impl Iterator<Item = &'a Binding> {
+        unifier.iter().filter(|subst| {
+            !unsafe_.effect.parameters.contains(&subst.var)
+                && self.bindings.consistent_with_inequality(
+                    subst.var,
+                    subst.var_id,
+                    subst.term,
+                    subst.term_id,
+                )
+        })
     }
 
     fn separate(
@@ -478,7 +504,9 @@ impl Plan {
         unsafe_: &Unsafe,
         unifier: &[Binding],
     ) {
-        let goal = self.separation_goal(ctx, unsafe_, unifier);
+        let Some(goal) = self.separation_goal(ctx, unsafe_, unifier) else {
+            return;
+        };
 
         let mut new_open_conds = self.open_conds.clone();
         let mut new_num_open_conds = self.num_open_conds;
@@ -590,13 +618,14 @@ impl Plan {
         plans: &mut Vec<Rc<Plan>>,
         open_cond: &OpenCondition,
     ) {
-        if let Some(literal) = open_cond.literal() {
-            if let Some(achievers) = ctx.literal_achievers(&literal) {
-                self.add_step(ctx, plans, &literal, open_cond, achievers);
-                self.reuse_step(ctx, plans, &literal, open_cond, achievers);
+        let refinement = OpenConditionRefinement::new(self, open_cond);
+        if let Some(literal) = open_cond.literal_ref() {
+            if let Some(achievers) = ctx.literal_achievers_ref(literal) {
+                self.add_step(ctx, plans, literal, &refinement, achievers);
+                self.reuse_step(ctx, plans, literal, &refinement);
             }
-            if let Literal::Negation(atom) = &literal {
-                self.new_cw_link(ctx, plans, atom, open_cond, false);
+            if let LiteralRef::Negation(atom) = literal {
+                self.new_cw_link(ctx, plans, atom, &refinement, false);
             }
         } else if let Some((left, right)) = open_cond.inequality() {
             self.handle_inequality(ctx, plans, left, right, open_cond);
@@ -613,9 +642,10 @@ impl Plan {
         plans: &mut Vec<Rc<Plan>>,
         open_cond: &OpenCondition,
     ) {
+        let refinement = OpenConditionRefinement::new(self, open_cond);
         let disjuncts = open_cond.disjunction().unwrap().to_vec();
         for f in disjuncts {
-            let mut new_open_conds = chain::remove(&self.open_conds, open_cond);
+            let mut new_open_conds = refinement.remaining();
             let mut new_num_open_conds = self.num_open_conds - 1;
             let mut new_bindings: Vec<Binding> = Vec::new();
             let added = add_goal(
@@ -655,6 +685,7 @@ impl Plan {
         right: Term,
         open_cond: &OpenCondition,
     ) {
+        let refinement = OpenConditionRefinement::new(self, open_cond);
         let step_id = open_cond.step_id;
         // Both terms are variables (the only inequality open condition produced).
         let var1 = left.as_variable();
@@ -682,7 +713,7 @@ impl Plan {
                     bindings,
                     self.unsafes.clone(),
                     self.num_unsafes,
-                    chain::remove(&self.open_conds, open_cond),
+                    refinement.remaining(),
                     self.num_open_conds - 1,
                 ));
             }
@@ -693,8 +724,8 @@ impl Plan {
         &self,
         ctx: &SearchContext,
         plans: &mut Vec<Rc<Plan>>,
-        literal: &Literal,
-        open_cond: &OpenCondition,
+        literal: LiteralRef<'_>,
+        refinement: &OpenConditionRefinement<'_>,
         achievers: &[(Rc<StepAction>, usize)],
     ) {
         // Under `-p symmetry`, a ground step may introduce an interchangeable
@@ -729,7 +760,7 @@ impl Plan {
                 // variables resolve correctly.
                 ctx.register_step(step.id, action);
                 let effect = action.effects[*effect_idx].clone();
-                self.new_link(ctx, plans, &step, &effect, literal, open_cond, false);
+                self.new_link(ctx, plans, &step, &effect, literal, refinement, false);
             }
         }
     }
@@ -738,18 +769,19 @@ impl Plan {
         &self,
         ctx: &SearchContext,
         plans: &mut Vec<Rc<Plan>>,
-        literal: &Literal,
-        open_cond: &OpenCondition,
-        achievers: &[(Rc<StepAction>, usize)],
+        literal: LiteralRef<'_>,
+        refinement: &OpenConditionRefinement<'_>,
     ) {
+        let open_cond = refinement.open;
         let gt = open_cond.when.start_time();
+        let mut achievers_for = ctx.reuse_achievers(literal);
         for sc in chain::iter(&self.steps) {
             let step = sc.clone();
             if self
                 .orderings
                 .possibly_before(step.id, StepTime::AtStart, open_cond.step_id, gt)
             {
-                for (action, effect_idx) in achievers {
+                for (action, effect_idx) in achievers_for(&step.action) {
                     if Rc::ptr_eq(action, &step.action) {
                         let effect = action.effects[*effect_idx].clone();
                         let et = StepTime::AtEnd;
@@ -757,7 +789,7 @@ impl Plan {
                             .orderings
                             .possibly_before(step.id, et, open_cond.step_id, gt)
                         {
-                            self.new_link(ctx, plans, &step, &effect, literal, open_cond, false);
+                            self.new_link(ctx, plans, &step, &effect, literal, refinement, false);
                         }
                     }
                 }
@@ -774,19 +806,32 @@ impl Plan {
         plans: &mut Vec<Rc<Plan>>,
         step: &Step,
         effect: &Effect,
-        literal: &Literal,
-        open_cond: &OpenCondition,
+        literal: LiteralRef<'_>,
+        refinement: &OpenConditionRefinement<'_>,
         test_only: bool,
     ) -> bool {
-        let mut mgu: Vec<Binding> = Vec::new();
-        if self.bindings.unify_mgu(
+        let open_cond = refinement.open;
+        let mut mgu = smallvec::SmallVec::<[Binding; 4]>::new();
+        if self.bindings.unify_ref_mgu(
             &ctx.type_ctx(),
             &mut mgu,
-            &effect.literal,
+            (&effect.literal).into(),
             step.id,
             literal,
             open_cond.step_id,
         ) {
+            // Unification already checked the added bindings. Reusing an
+            // unconditional, unquantified effect introduces no more goals or
+            // constraints, so a count probe is finished. Reuse callers checked
+            // the producer/consumer ordering before reaching this point.
+            if test_only
+                && step.id <= self.num_steps
+                && effect.parameters.is_empty()
+                && effect.condition.tautology()
+                && effect.link_condition.tautology()
+            {
+                return true;
+            }
             // Keep flaw-count probes unchanged. Actual children still undergo
             // full propagation after refinement, including correlations and
             // constraints shared with every older step.
@@ -798,7 +843,7 @@ impl Plan {
                 ctx.pruned.set(ctx.pruned.get() + 1);
                 return false;
             }
-            self.make_link(ctx, plans, step, effect, open_cond, &mgu, test_only)
+            self.make_link(ctx, plans, step, effect, refinement, mgu, test_only)
         } else {
             false
         }
@@ -811,21 +856,22 @@ impl Plan {
         ctx: &SearchContext,
         plans: &mut Vec<Rc<Plan>>,
         negation_atom: &Atom,
-        open_cond: &OpenCondition,
+        refinement: &OpenConditionRefinement<'_>,
         test_only: bool,
     ) -> bool {
+        let open_cond = refinement.open;
         // The init action's effects are the only effects considered (closed
         // world over the initial state).
         let mut goals = Rc::new(Formula::True);
-        let positive = Literal::Atom(negation_atom.clone());
+        let positive = LiteralRef::Atom(negation_atom);
         for effect in ctx.init_action.effects.iter() {
-            let mut mgu: Vec<Binding> = Vec::new();
-            if self.bindings.unify_mgu(
+            let mut mgu = smallvec::SmallVec::<[Binding; 4]>::new();
+            if self.bindings.unify_ref_mgu(
                 &ctx.type_ctx(),
                 &mut mgu,
-                &effect.literal,
+                (&effect.literal).into(),
                 INIT_ID,
-                &positive,
+                positive,
                 open_cond.step_id,
             ) {
                 if mgu.is_empty() {
@@ -845,7 +891,7 @@ impl Plan {
         let mut new_open_conds = if test_only {
             None
         } else {
-            chain::remove(&self.open_conds, open_cond)
+            refinement.remaining()
         };
         let mut new_num_open_conds = self.num_open_conds - 1;
         let mut new_bindings: Vec<Binding> = Vec::new();
@@ -868,14 +914,11 @@ impl Plan {
                     from_id: INIT_ID,
                     effect_time: StepTime::AtEnd,
                     to_id: open_cond.step_id,
-                    condition: Rc::new(open_cond.literal().unwrap()),
+                    condition: ctx.link_literal(&open_cond.condition),
                     condition_time: open_cond.when,
                 };
                 let new_links = chain::cons(link, self.links.clone());
-                let link = &new_links
-                    .as_ref()
-                    .expect("cons yields a non-empty chain")
-                    .head;
+                let link = new_links.as_ref().expect("cons yields a non-empty chain");
                 let mut new_unsafes = self.unsafes.clone();
                 let mut new_num_unsafes = self.num_unsafes;
                 link_threats(
@@ -924,30 +967,22 @@ impl Plan {
         plans: &mut Vec<Rc<Plan>>,
         step: &Step,
         effect: &Effect,
-        open_cond: &OpenCondition,
-        unifier: &[Binding],
+        refinement: &OpenConditionRefinement<'_>,
+        mut new_bindings: smallvec::SmallVec<[Binding; 4]>,
         test_only: bool,
     ) -> bool {
+        let open_cond = refinement.open;
         // Rename universally-quantified effect parameters to fresh per-step
         // variables, so binding one instance (to establish this link) leaves the
         // original parameter free for other instances and for threat detection.
-        let mut new_bindings: Vec<Binding> = Vec::with_capacity(unifier.len());
+        // Keep the unifier's inline buffer through refinement. Most links add
+        // only a few constraints; quantified effects can rename it in place.
         let mut forall_subst: HashMap<Variable, Term> = HashMap::new();
-        if effect.parameters.is_empty() {
-            new_bindings.extend_from_slice(unifier);
-        } else {
-            for subst in unifier {
+        if !effect.parameters.is_empty() {
+            for subst in &mut new_bindings {
                 if effect.parameters.contains(&subst.var) {
                     let fresh = fresh_for(ctx, &mut forall_subst, subst.var, step.id);
-                    new_bindings.push(Binding::new(
-                        fresh,
-                        subst.var_id,
-                        subst.term,
-                        subst.term_id,
-                        true,
-                    ));
-                } else {
-                    new_bindings.push(*subst);
+                    *subst = Binding::new(fresh, subst.var_id, subst.term, subst.term_id, true);
                 }
             }
         }
@@ -955,7 +990,7 @@ impl Plan {
         let mut new_open_conds = if test_only {
             None
         } else {
-            chain::remove(&self.open_conds, open_cond)
+            refinement.remaining()
         };
         let mut new_num_open_conds = self.num_open_conds - 1;
 
@@ -1012,6 +1047,14 @@ impl Plan {
             None => return false,
         };
 
+        if test_only {
+            // Callers have checked existing-step placement; a fresh producer
+            // has no ordering edges yet. refine_with_step cannot reject this
+            // link, and building its closure just to discard it dominated
+            // bounded flaw-count probes on long plans.
+            return true;
+        }
+
         let new_orderings = match self.orderings.refine_with_step(
             Ordering::new(
                 step.id,
@@ -1025,28 +1068,18 @@ impl Plan {
             None => return false,
         };
 
-        if test_only {
-            // Feasible. The link, its threats and the child plan itself matter
-            // only to a caller that is going to search the child.
-            return true;
-        }
-
         // Add the new link.
         let link = Link {
             from_id: step.id,
             effect_time: StepTime::AtEnd,
             to_id: open_cond.step_id,
-            condition: Rc::new(open_cond.literal().unwrap()),
+            condition: ctx.link_literal(&open_cond.condition),
             condition_time: open_cond.when,
         };
-        // Cons first, then borrow the link back out of the node just built.
-        // Cloning it for `link_threats` instead would copy the condition atom's
-        // term vector on every link the search creates.
+        // Threats share the link's existing history node without allocating a
+        // separate reference-counted link or copying its fields.
         let new_links = chain::cons(link, self.links.clone());
-        let link = &new_links
-            .as_ref()
-            .expect("cons yields a non-empty chain")
-            .head;
+        let link = new_links.as_ref().expect("cons yields a non-empty chain");
 
         // Threats to the new link.
         let mut new_unsafes = self.unsafes.clone();
@@ -1091,16 +1124,44 @@ impl Plan {
     }
 }
 
+/// Removal is identical for every child resolving this occurrence. Keep the
+/// rebuilt prefix shared within the expansion. Counting probes and candidates
+/// rejected by unification never populate this cache.
+struct OpenConditionRefinement<'a> {
+    plan: &'a Plan,
+    open: &'a OpenCondition,
+    remaining: OnceCell<Option<Rc<Chain<OpenCondition>>>>,
+}
+
+impl<'a> OpenConditionRefinement<'a> {
+    fn new(plan: &'a Plan, open: &'a OpenCondition) -> Self {
+        Self {
+            plan,
+            open,
+            remaining: OnceCell::new(),
+        }
+    }
+
+    fn remaining(&self) -> Option<Rc<Chain<OpenCondition>>> {
+        self.remaining
+            .get_or_init(|| chain::remove(&self.plan.open_conds, self.open))
+            .clone()
+    }
+}
+
 /// Resumable counts for one flaw in one immutable plan. Kept only during flaw
 /// selection, never shared between plans or after their bindings change.
 /// Construct lazily: unrestricted LIFO/FIFO criteria need no counting at all.
 pub(crate) struct OpenConditionCounts<'a> {
     plan: &'a Plan,
     open: &'a OpenCondition,
-    literal: Option<Literal>,
+    literal: Option<LiteralRef<'a>>,
     new_cursor: usize,
     new_count: i32,
     reuse_step: Option<&'a Chain<Step>>,
+    reuse_candidates: Option<Rc<[crate::search::ReuseCandidate]>>,
+    reuse_candidate: usize,
+    reuse_prepared: bool,
     reuse_cursor: usize,
     reuse_count: i32,
     cw_done: bool,
@@ -1114,10 +1175,13 @@ impl<'a> OpenConditionCounts<'a> {
         Self {
             plan,
             open,
-            literal: open.literal(),
+            literal: open.literal_ref(),
             new_cursor: 0,
             new_count: 0,
             reuse_step: plan.steps.as_deref(),
+            reuse_candidates: None,
+            reuse_candidate: 0,
+            reuse_prepared: false,
             reuse_cursor: 0,
             reuse_count: 0,
             cw_done: false,
@@ -1128,10 +1192,10 @@ impl<'a> OpenConditionCounts<'a> {
     }
 
     fn new_up_to(&mut self, ctx: &SearchContext, cap: i32) -> i32 {
-        let Some(literal) = &self.literal else {
+        let Some(literal) = self.literal else {
             return 0;
         };
-        let achievers = ctx.literal_achievers(literal).unwrap_or(&[]);
+        let achievers = ctx.literal_achievers_ref(literal).unwrap_or(&[]);
         let mut unused = Vec::new();
         while self.new_count < cap && self.new_cursor < achievers.len() {
             let (action, index) = &achievers[self.new_cursor];
@@ -1148,15 +1212,33 @@ impl<'a> OpenConditionCounts<'a> {
             {
                 self.tested_candidates += 1;
             }
-            if self.plan.new_link(
-                ctx,
-                &mut unused,
-                &step,
-                &action.effects[*index],
-                literal,
-                self.open,
-                true,
-            ) {
+            let effect = &action.effects[*index];
+            let possible = if effect.parameters.is_empty()
+                && effect.condition.tautology()
+                && effect.link_condition.tautology()
+                && only_open_goals(&action.precondition)
+            {
+                // A fresh step has no ordering constraints; these preconditions
+                // only add open goals, with no bindings or witness allocation.
+                self.plan.bindings.unify_ref(
+                    &ctx.type_ctx(),
+                    (&effect.literal).into(),
+                    step.id,
+                    literal,
+                    self.open.step_id,
+                )
+            } else {
+                self.plan.new_link(
+                    ctx,
+                    &mut unused,
+                    &step,
+                    effect,
+                    literal,
+                    &OpenConditionRefinement::new(self.plan, self.open),
+                    true,
+                )
+            };
+            if possible {
                 self.new_count += 1;
             }
         }
@@ -1164,29 +1246,27 @@ impl<'a> OpenConditionCounts<'a> {
     }
 
     fn reuse_up_to(&mut self, ctx: &SearchContext, cap: i32) -> i32 {
-        let Some(literal) = &self.literal else {
+        let Some(literal) = self.literal else {
             return 0;
         };
-        let achievers = ctx.literal_achievers(literal).unwrap_or(&[]);
+        if !self.reuse_prepared {
+            self.reuse_candidates = ctx.reuse_candidates(self.plan, literal);
+            self.reuse_prepared = true;
+        }
+        let all = ctx.literal_achievers_ref(literal).unwrap_or(&[]);
+        let mut achievers_for = ctx.reuse_achievers(literal);
         let mut unused = Vec::new();
         while self.reuse_count < cap {
-            let Some(node) = self.reuse_step else {
-                break;
+            let (step, achievers) = if let Some(candidates) = &self.reuse_candidates {
+                let Some(candidate) = candidates.get(self.reuse_candidate) else {
+                    break;
+                };
+                (&candidate.step, &all[candidate.effects.clone()])
+            } else {
+                let Some(node) = self.reuse_step else { break };
+                (&node.head, achievers_for(&node.head.action))
             };
-            let step = &node.head;
-            // A predicate bucket can contain thousands of initial facts.
-            // Reject unrelated actions from their shorter effect lists before
-            // scanning that bucket once for every committed step. Keep the
-            // original bucket and cursor for matching actions so enumeration
-            // order and resumed counts remain unchanged.
-            let unrelated = self.reuse_cursor == 0
-                && step.id != INIT_ID
-                && achievers.len() > step.action.effects.len()
-                && !step.action.effects.iter().any(|effect| {
-                    effect.literal.negative() == literal.negative()
-                        && effect.literal.atom().predicate == literal.atom().predicate
-                });
-            if unrelated
+            if achievers.is_empty()
                 || !self.plan.orderings.possibly_before(
                     step.id,
                     StepTime::AtEnd,
@@ -1194,10 +1274,24 @@ impl<'a> OpenConditionCounts<'a> {
                     self.open.when.start_time(),
                 )
             {
-                self.reuse_step = node.tail.as_deref();
+                self.reuse_candidate += 1;
+                self.reuse_step = self.reuse_step.and_then(|node| node.tail.as_deref());
                 self.reuse_cursor = 0;
                 continue;
             }
+            // Init's effects are ground, unconditional facts. Resolve this
+            // open condition once for the whole bucket; a successful match is
+            // exactly the feasibility check performed by new_link's count path.
+            let mut init_pattern = (step.id == INIT_ID
+                && Rc::ptr_eq(&step.action, &ctx.init_action)
+                && !literal.atom().ground())
+            .then(|| {
+                self.plan.bindings.resolve_pattern(
+                    &ctx.type_ctx(),
+                    &literal.atom().terms,
+                    self.open.step_id,
+                )
+            });
             while self.reuse_cursor < achievers.len() && self.reuse_count < cap {
                 let (action, index) = &achievers[self.reuse_cursor];
                 self.reuse_cursor += 1;
@@ -1208,34 +1302,55 @@ impl<'a> OpenConditionCounts<'a> {
                 {
                     self.tested_candidates += 1;
                 }
-                if self.plan.new_link(
-                    ctx,
-                    &mut unused,
-                    step,
-                    &action.effects[*index],
-                    literal,
-                    self.open,
-                    true,
-                ) {
+                let effect = &action.effects[*index];
+                let possible = if let Some(pattern) = &mut init_pattern {
+                    let possible = pattern.matches(&ctx.type_ctx(), &effect.literal.atom().terms);
+                    debug_assert_eq!(
+                        possible,
+                        self.plan.bindings.unify_ref(
+                            &ctx.type_ctx(),
+                            (&effect.literal).into(),
+                            step.id,
+                            literal,
+                            self.open.step_id
+                        )
+                    );
+                    possible
+                } else {
+                    self.plan.new_link(
+                        ctx,
+                        &mut unused,
+                        step,
+                        effect,
+                        literal,
+                        &OpenConditionRefinement::new(self.plan, self.open),
+                        true,
+                    )
+                };
+                if possible {
                     self.reuse_count += 1;
                 }
             }
             if self.reuse_cursor == achievers.len() {
-                self.reuse_step = node.tail.as_deref();
+                self.reuse_candidate += 1;
+                self.reuse_step = self.reuse_step.and_then(|node| node.tail.as_deref());
                 self.reuse_cursor = 0;
             }
         }
         if self.reuse_count < cap && !self.cw_done {
             self.cw_done = true;
-            if let Literal::Negation(atom) = literal {
+            if let LiteralRef::Negation(atom) = literal {
                 #[cfg(test)]
                 {
                     self.tested_candidates += 1;
                 }
-                if self
-                    .plan
-                    .new_cw_link(ctx, &mut unused, atom, self.open, true)
-                {
+                if self.plan.new_cw_link(
+                    ctx,
+                    &mut unused,
+                    atom,
+                    &OpenConditionRefinement::new(self.plan, self.open),
+                    true,
+                ) {
                     self.reuse_count += 1;
                 }
             }
@@ -1295,7 +1410,7 @@ impl Plan {
         let lt1 = link.effect_time;
         let lt2 = link.condition_time.end_time();
         let et = StepTime::AtEnd;
-        let mut unifier: Vec<Binding> = Vec::new();
+        let mut unifier = smallvec::SmallVec::<[Binding; 4]>::new();
         if unsafe_
             .effect
             .threat_possible(&self.bindings, unsafe_.step_id)
@@ -1321,7 +1436,29 @@ impl Plan {
     }
 
     fn separate_count(&self, ctx: &SearchContext, unsafe_: &Unsafe, unifier: &[Binding]) -> i32 {
-        let goal = self.separation_goal(ctx, unsafe_, unifier);
+        if unsafe_.effect.condition.tautology() && unsafe_.effect.link_condition.tautology() {
+            let mut candidates = self.separation_bindings(unsafe_, unifier);
+            let Some(first) = candidates.next() else {
+                return 0;
+            };
+            if candidates.next().is_some() {
+                // Multiple alternatives become one disjunctive open condition;
+                // their bindings are imposed only when it is later refined.
+                return 1;
+            }
+            let inequality = Binding {
+                equality: false,
+                ..*first
+            };
+            return i32::from(
+                self.bindings
+                    .add(&ctx.type_ctx(), &[inequality], true)
+                    .is_some(),
+            );
+        }
+        let Some(goal) = self.separation_goal(ctx, unsafe_, unifier) else {
+            return 0;
+        };
         let mut dummy_oc: Option<Rc<Chain<OpenCondition>>> = None;
         let mut dummy_n = 0usize;
         let mut new_bindings: Vec<Binding> = Vec::new();
@@ -1395,7 +1532,7 @@ impl Plan {
         let lt1 = link.effect_time;
         let lt2 = link.condition_time.end_time();
         let et = StepTime::AtEnd;
-        let mut unifier: Vec<Binding> = Vec::new();
+        let mut unifier = smallvec::SmallVec::<[Binding; 4]>::new();
         let possible = unsafe_
             .effect
             .threat_possible(&self.bindings, unsafe_.step_id);
@@ -1557,6 +1694,7 @@ impl Plan {
         open_cond: &OpenCondition,
         limit: i32,
     ) -> bool {
+        let refinement = OpenConditionRefinement::new(self, open_cond);
         let mut plans: Vec<Rc<Plan>> = Vec::new();
         let mut found = 0;
         if let Some(achievers) = ctx.literal_achievers(literal) {
@@ -1568,7 +1706,15 @@ impl Plan {
                     };
                     ctx.register_step(step.id, action);
                     let effect = action.effects[*effect_idx].clone();
-                    if self.new_link(ctx, &mut plans, &step, &effect, literal, open_cond, true) {
+                    if self.new_link(
+                        ctx,
+                        &mut plans,
+                        &step,
+                        &effect,
+                        literal.into(),
+                        &refinement,
+                        true,
+                    ) {
                         found += 1;
                         if found > limit {
                             return false;
@@ -1589,6 +1735,7 @@ impl Plan {
         open_cond: &OpenCondition,
         limit: i32,
     ) -> bool {
+        let refinement = OpenConditionRefinement::new(self, open_cond);
         let mut plans: Vec<Rc<Plan>> = Vec::new();
         let mut found = 0;
         let gt = open_cond.when.start_time();
@@ -1607,7 +1754,13 @@ impl Plan {
                             {
                                 let effect = action.effects[*effect_idx].clone();
                                 if self.new_link(
-                                    ctx, &mut plans, step, &effect, literal, open_cond, true,
+                                    ctx,
+                                    &mut plans,
+                                    step,
+                                    &effect,
+                                    literal.into(),
+                                    &refinement,
+                                    true,
                                 ) {
                                     found += 1;
                                     if found > limit {
@@ -1623,7 +1776,7 @@ impl Plan {
         if let Literal::Negation(atom) = literal {
             // Keep this legacy counting API as a construction-based reference
             // for the feasibility-only closed-world path in OpenConditionCounts.
-            self.new_cw_link(ctx, &mut plans, atom, open_cond, false);
+            self.new_cw_link(ctx, &mut plans, atom, &refinement, false);
             found += plans.len() as i32;
             if found > limit {
                 return false;
@@ -1669,14 +1822,24 @@ fn fresh_for(
     v
 }
 
+/// Whether add_goal only records open conditions, with no immediate binding
+/// constraints, contradiction or quantified-variable allocation.
+fn only_open_goals(goal: &Formula) -> bool {
+    match goal {
+        Formula::True | Formula::Atom(_) | Formula::Negation(_) | Formula::Disjunction(_) => true,
+        Formula::Conjunction(parts) => parts.iter().all(|part| only_open_goals(part)),
+        _ => false,
+    }
+}
+
 /// Adds a goal formula to the open-condition chain, accumulating binding
 /// constraints from equality/inequality literals. Returns false if the goal is
 /// a contradiction.
-fn add_goal(
+fn add_goal<B: Extend<Binding>>(
     ctx: &SearchContext,
     open_conds: &mut Option<Rc<Chain<OpenCondition>>>,
     num_open_conds: &mut usize,
-    new_bindings: &mut Vec<Binding>,
+    new_bindings: &mut B,
     goal: Rc<Formula>,
     step_id: usize,
     test_only: bool,
@@ -1687,26 +1850,20 @@ fn add_goal(
     if goal.contradiction() {
         return false;
     }
-    let mut goals: Vec<Rc<Formula>> = vec![goal];
+    let mut goals = smallvec::SmallVec::<[Rc<Formula>; 4]>::new();
+    goals.push(goal);
     while let Some(g) = goals.pop() {
         match g.as_ref() {
             Formula::Atom(_) | Formula::Negation(_) => {
                 if !test_only {
-                    // Rebuild the formula directly rather than by way of a
-                    // `Literal`, which cloned the atom once to be made and
-                    // again in `to_formula`. The `Rc` is still fresh: open
-                    // conditions are identified by pointer, so sharing `g`
-                    // here would make distinct ones compare equal.
-                    let condition = match g.as_ref() {
-                        Formula::Atom(a) => Rc::new(Formula::Atom(a.clone())),
-                        Formula::Negation(a) => Rc::new(Formula::Negation(a.clone())),
-                        _ => unreachable!("matched an atom or a negation above"),
-                    };
+                    // Formula data belongs to the schema; a small occurrence
+                    // ID distinguishes repeated obligations at the same step.
                     *open_conds = chain::cons(
                         OpenCondition {
                             step_id,
-                            condition,
+                            condition: g.clone(),
                             when: FormulaTime::AtStart,
+                            occurrence: ctx.open_occurrence(),
                         },
                         open_conds.clone(),
                     );
@@ -1725,6 +1882,7 @@ fn add_goal(
                             step_id,
                             condition: g.clone(),
                             when: FormulaTime::AtStart,
+                            occurrence: 0,
                         },
                         open_conds.clone(),
                     );
@@ -1759,7 +1917,7 @@ fn add_goal(
                     }
                 } else {
                     let (var, var_id, term, term_id) = binding_of(*left, lid, *right, rid);
-                    new_bindings.push(Binding::new(var, var_id, term, term_id, is_eq));
+                    new_bindings.extend([Binding::new(var, var_id, term, term_id, is_eq)]);
                 }
             }
             Formula::Exists { params, body } => {
@@ -1774,13 +1932,13 @@ fn add_goal(
                         return false;
                     }
                     let var = fresh_for(ctx, &mut subst, param, step_id);
-                    new_bindings.push(Binding::new(
+                    new_bindings.extend([Binding::new(
                         var,
                         step_id,
                         Term::Variable(var),
                         step_id,
                         true,
-                    ));
+                    )]);
                 }
                 goals.push(body.substitute(&subst));
             }
@@ -1865,11 +2023,12 @@ pub fn link_threats(
     ctx: &SearchContext,
     unsafes: &mut Option<Rc<Chain<Unsafe>>>,
     num_unsafes: &mut usize,
-    link: &Link,
+    link_node: &Rc<Chain<Link>>,
     steps: &Option<Rc<Chain<Step>>>,
     orderings: &BinaryOrderings,
     bindings: &Bindings,
 ) {
+    let link = &link_node.head;
     let lt1 = link.effect_time;
     let lt2 = link.condition_time.end_time();
     for s in chain::iter(steps) {
@@ -1893,7 +2052,10 @@ pub fn link_threats(
                 // rules out most effects before the second `Rc` hop into the
                 // link condition and the unification below.
                 let classical = e.literal.may_affect(&link.condition);
-                if !classical && !effect_e_deletes(ctx, bindings, e, s.id, link) {
+                if !classical
+                    && (!ctx.params.prune.edelete
+                        || !effect_e_deletes(ctx, bindings, e, s.id, link))
+                {
                     continue;
                 }
                 if !e.threat_possible(bindings, s.id) {
@@ -1910,7 +2072,7 @@ pub fn link_threats(
                 {
                     *unsafes = chain::cons(
                         Unsafe {
-                            link: link.clone(),
+                            link: LinkRef(link_node.clone()),
                             step_id: s.id,
                             effect: e.clone(),
                         },
@@ -1933,7 +2095,8 @@ pub fn step_threats(
     orderings: &BinaryOrderings,
     bindings: &Bindings,
 ) {
-    for l in chain::iter(links) {
+    for node in std::iter::successors(links.as_ref(), |node| node.tail.as_ref()) {
+        let l = &node.head;
         let lt1 = l.effect_time;
         let lt2 = l.condition_time.end_time();
         if orderings.possibly_not_after(l.from_id, lt1, step.id, StepTime::AtEnd)
@@ -1951,7 +2114,10 @@ pub fn step_threats(
             for e in step.action.effects.iter() {
                 // See `link_threats`.
                 let classical = e.literal.may_affect(&l.condition);
-                if !classical && !effect_e_deletes(ctx, bindings, e, step.id, l) {
+                if !classical
+                    && (!ctx.params.prune.edelete
+                        || !effect_e_deletes(ctx, bindings, e, step.id, l))
+                {
                     continue;
                 }
                 if !e.threat_possible(bindings, step.id) {
@@ -1962,7 +2128,7 @@ pub fn step_threats(
                 {
                     *unsafes = chain::cons(
                         Unsafe {
-                            link: l.clone(),
+                            link: LinkRef(node.clone()),
                             step_id: step.id,
                             effect: e.clone(),
                         },
@@ -1981,6 +2147,178 @@ mod counting_tests {
     use crate::heuristics::FlawSelectionOrder;
     use crate::params::Parameters;
     use crate::parser::{lower_domain, lower_problem, read_pddl, ParsedUnit};
+
+    #[test]
+    fn sibling_refinements_share_the_removed_open_condition_prefix() {
+        let ParsedUnit::Domain(d) = read_pddl(
+            "(define (domain sharing) (:predicates (p) (q) (r))
+            (:action a :parameters () :precondition (and) :effect (and (p) (q) (r)))
+            (:action b :parameters () :precondition (and) :effect (and (p) (q) (r))))",
+        )
+        .unwrap() else {
+            panic!()
+        };
+        let domain = lower_domain(&d).unwrap();
+        let ParsedUnit::Problem(p) =
+            read_pddl("(define (problem p) (:domain sharing) (:init) (:goal (and (p) (q) (r))))")
+                .unwrap()
+        else {
+            panic!()
+        };
+        let problem = lower_problem(&p, &domain).unwrap();
+        let params = Parameters::default();
+        let ctx = SearchContext::new(&domain, &problem, &params);
+        let plan = Plan::make_initial_plan(&ctx).unwrap();
+        ctx.register_plan(&plan);
+        // Exercise head, middle and tail removal, retaining the parent's
+        // occurrence identities and the original child generation order.
+        for open in chain::iter(&plan.open_conds) {
+            let mut children = Vec::new();
+            plan.handle_open_condition(&ctx, &mut children, open);
+            assert_eq!(children.len(), 2);
+            let first = children[0].open_conds.as_ref().unwrap();
+            assert!(Rc::ptr_eq(first, children[1].open_conds.as_ref().unwrap()));
+            let expected: Vec<_> = chain::iter(&plan.open_conds)
+                .filter(|other| *other != open)
+                .cloned()
+                .collect();
+            assert_eq!(first.iter().cloned().collect::<Vec<_>>(), expected);
+            assert_eq!(chain::len(&plan.open_conds), 3);
+            assert_eq!(children[0].num_open_conds, 2);
+            assert_eq!(children[1].num_open_conds, 2);
+        }
+    }
+
+    #[test]
+    fn direct_separation_counts_match_materialized_children() {
+        let ParsedUnit::Domain(d) = read_pddl(
+            "(define (domain t) (:predicates (p ?x ?y))
+            (:action remove :parameters (?x ?y) :precondition (and) :effect (not (p ?x ?y))))",
+        )
+        .unwrap() else {
+            panic!()
+        };
+        let domain = lower_domain(&d).unwrap();
+        let ParsedUnit::Problem(p) = read_pddl(
+            "(define (problem p) (:domain t) (:objects a b) (:init (p a b)) (:goal (p a b)))",
+        )
+        .unwrap() else {
+            panic!()
+        };
+        let problem = lower_problem(&p, &domain).unwrap();
+        let params = Parameters::default();
+        let ctx = SearchContext::new(&domain, &problem, &params);
+        let mut initial = Plan::make_initial_plan(&ctx).unwrap();
+        let literal = chain::iter(&initial.open_conds)
+            .next()
+            .unwrap()
+            .literal()
+            .unwrap();
+        let (action, effect_index) = &ctx.literal_achievers(&literal.negate()).unwrap()[0];
+        ctx.register_step(1, action);
+        ctx.register_step(2, action);
+        let effect = action.effects[*effect_index].clone();
+        let link = Chain::new(
+            Link {
+                from_id: INIT_ID,
+                effect_time: StepTime::AtEnd,
+                to_id: GOAL_ID,
+                condition: Rc::new(literal),
+                condition_time: FormulaTime::AtStart,
+            },
+            None,
+        );
+        let threat = Unsafe {
+            link: LinkRef(link),
+            step_id: 1,
+            effect,
+        };
+        let initial_mut = Rc::get_mut(&mut initial).unwrap();
+        initial_mut.unsafes = chain::cons(threat.clone(), None);
+        initial_mut.num_unsafes = 1;
+        let options = [
+            Binding::new(
+                Variable(0),
+                1,
+                Term::Object(crate::terms::Object(0)),
+                0,
+                true,
+            ),
+            Binding::new(
+                Variable(1),
+                1,
+                Term::Object(crate::terms::Object(1)),
+                GOAL_ID,
+                true,
+            ),
+            Binding::new(Variable(0), 1, Term::Variable(Variable(1)), 1, true),
+            Binding::new(Variable(0), 1, Term::Variable(Variable(0)), 2, true),
+        ];
+        let mut seen = [false; 2];
+        for base in 0..9 {
+            let bindings = if base == 0 {
+                initial.bindings.clone()
+            } else {
+                let mut b = options[(base - 1) / 2];
+                b.equality = base % 2 == 0;
+                initial.bindings.add(&ctx.type_ctx(), &[b], false).unwrap()
+            };
+            let plan = initial.clone().with_bindings(bindings);
+            for mut code in 0..85 {
+                let mut unifier = Vec::new();
+                while code > 0 {
+                    unifier.push(options[(code - 1) % 4]);
+                    code = (code - 1) / 4;
+                }
+                let count = plan.separate_count(&ctx, &threat, &unifier);
+                let mut children = Vec::new();
+                plan.separate(&ctx, &mut children, &threat, &unifier);
+                assert_eq!(count as usize, children.len(), "base {base}, {unifier:?}");
+                seen[count as usize] = true;
+            }
+        }
+        assert_eq!(seen, [true; 2]);
+    }
+
+    #[test]
+    fn shared_formulas_keep_repeated_literal_occurrences_distinct() {
+        let ParsedUnit::Domain(d) = read_pddl("(define (domain t) (:predicates (p)))").unwrap()
+        else {
+            panic!()
+        };
+        let domain = lower_domain(&d).unwrap();
+        let ParsedUnit::Problem(p) =
+            read_pddl("(define (problem p) (:domain t) (:init) (:goal (p)))").unwrap()
+        else {
+            panic!()
+        };
+        let problem = lower_problem(&p, &domain).unwrap();
+        let params = Parameters::default();
+        let ctx = SearchContext::new(&domain, &problem, &params);
+        let mut opens = None;
+        let mut count = 0;
+        let mut bindings = Vec::new();
+        for _ in 0..2 {
+            assert!(add_goal(
+                &ctx,
+                &mut opens,
+                &mut count,
+                &mut bindings,
+                problem.goal.clone(),
+                GOAL_ID,
+                false
+            ));
+        }
+        let first = &opens.as_ref().unwrap().head;
+        let second = &opens.as_ref().unwrap().tail.as_ref().unwrap().head;
+        assert!(Rc::ptr_eq(&first.condition, &problem.goal));
+        assert!(Rc::ptr_eq(&second.condition, &problem.goal));
+        assert_ne!(first, second);
+        assert_eq!(first, &first.clone());
+        let remaining = chain::remove(&opens, second);
+        assert_eq!(chain::len(&remaining), 1);
+        assert_eq!(&remaining.unwrap().head, first);
+    }
 
     #[test]
     fn zero_then_one_queries_resume_at_the_next_achiever() {
@@ -2104,7 +2442,8 @@ mod counting_tests {
                         assert_eq!(availability.exact(&ctx), count);
                         reused += usize::from(counts.reuse_count > 0);
                         closed_world += usize::from(
-                            matches!(counts.literal, Some(Literal::Negation(_))) && counts.cw_done,
+                            matches!(counts.literal, Some(LiteralRef::Negation(_)))
+                                && counts.cw_done,
                         );
                         checked += 1;
                     }

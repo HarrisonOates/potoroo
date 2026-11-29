@@ -8,14 +8,16 @@
 //! already an object, so the same interface degenerates to constant equality
 //! checks.
 
+use smallvec::SmallVec;
+
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use crate::chain::{self, Chain};
 use crate::fasthash::{FastMap, FastSet};
-use crate::formula::{Formula, Literal};
+use crate::formula::{Formula, Literal, LiteralRef};
 use crate::object_set::ObjectSet;
 use crate::terms::{Object, Term, TermTable, Variable};
 use crate::types::{Type, Types};
@@ -128,8 +130,20 @@ struct Varset {
     cd_set: Option<Rc<Chain<StepVariable>>>,
     /// Non-codesignated step-variables.
     ncd_set: Option<Rc<Chain<StepVariable>>>,
+    /// Bloom filter of codesignated variables; collisions still use the exact
+    /// list. Fits the class's existing padding on 64-bit targets.
+    cd_filter: u32,
     /// Most specific type of any member.
     ty: Type,
+}
+
+/// One bit per step-variable. This only rejects definite misses; equality
+/// remains the full-width `(Variable, usize)` comparison in the member list.
+#[inline]
+fn variable_bit(var: Variable, step_id: usize) -> u32 {
+    let hash = (step_id as u64).wrapping_mul(0x9e3779b97f4a7c15)
+        ^ (var.0 as u64).wrapping_mul(0x517cc1b727220a95);
+    1 << (hash >> 59)
 }
 
 impl Varset {
@@ -137,8 +151,10 @@ impl Varset {
         self.constant == Some(obj)
     }
 
+    #[inline]
     fn includes_var(&self, var: Variable, step_id: usize) -> bool {
-        chain::iter(&self.cd_set).any(|sv| sv.0 == var && sv.1 == step_id)
+        self.cd_filter & variable_bit(var, step_id) != 0
+            && chain::iter(&self.cd_set).any(|sv| sv.0 == var && sv.1 == step_id)
     }
 
     fn excludes_var(&self, var: Variable, step_id: usize) -> bool {
@@ -159,6 +175,7 @@ impl Varset {
                 Some(Varset {
                     constant: Some(obj),
                     cd_set: self.cd_set.clone(),
+                    cd_filter: self.cd_filter,
                     ncd_set: self.ncd_set.clone(),
                     ty: ot,
                 })
@@ -168,24 +185,29 @@ impl Varset {
         }
     }
 
-    /// Adds a variable to this varset, or `None` if excluded/incompatible.
-    fn add_var(&self, ctx: &TypeContext, var: Variable, step_id: usize) -> Option<Varset> {
+    fn type_with_var(&self, ctx: &TypeContext, var: Variable, step_id: usize) -> Option<Type> {
         if self.excludes_var(var, step_id) {
             return None;
         }
         let var_ty = ctx.variable_type(var, step_id);
-        let tt = if self.constant.is_some() {
+        if self.constant.is_some() {
             if !ctx.types.subtype(self.ty, var_ty) {
                 return None;
             }
-            self.ty
+            Some(self.ty)
         } else {
-            ctx.most_specific(self.ty, var_ty)?
-        };
+            ctx.most_specific(self.ty, var_ty)
+        }
+    }
+
+    /// Adds a variable to this varset, or `None` if excluded/incompatible.
+    fn add_var(&self, ctx: &TypeContext, var: Variable, step_id: usize) -> Option<Varset> {
+        let tt = self.type_with_var(ctx, var, step_id)?;
         let new_cd = chain::cons((var, step_id), self.cd_set.clone());
         Some(Varset {
             constant: self.constant,
             cd_set: new_cd,
+            cd_filter: self.cd_filter | variable_bit(var, step_id),
             ncd_set: self.ncd_set.clone(),
             ty: tt,
         })
@@ -204,6 +226,7 @@ impl Varset {
         Varset {
             constant: self.constant,
             cd_set: self.cd_set.clone(),
+            cd_filter: self.cd_filter,
             ncd_set: new_ncd,
             ty: self.ty,
         }
@@ -213,13 +236,13 @@ impl Varset {
         Varset {
             constant: self.constant,
             cd_set: self.cd_set.clone(),
+            cd_filter: self.cd_filter,
             ncd_set: self.ncd_set.clone(),
             ty: self.ty,
         }
     }
 
-    /// Combines two varsets, or `None` if inconsistent.
-    fn combine(&self, ctx: &TypeContext, vs: &Varset) -> Option<Varset> {
+    fn combined_type(&self, ctx: &TypeContext, vs: &Varset) -> Option<(Option<Object>, Type)> {
         let comb_obj;
         let tt;
         if let Some(c1) = self.constant {
@@ -242,6 +265,12 @@ impl Varset {
             comb_obj = None;
             tt = ctx.most_specific(self.ty, vs.ty)?;
         }
+        Some((comb_obj, tt))
+    }
+
+    /// Combines two varsets, or `None` if inconsistent.
+    fn combine(&self, ctx: &TypeContext, vs: &Varset) -> Option<Varset> {
+        let (comb_obj, tt) = self.combined_type(ctx, vs)?;
         // Combined codesignation list: self.cd ++ vs.cd, rejecting any vs.cd
         // member that self excludes.
         let mut comb_cd = self.cd_set.clone();
@@ -264,6 +293,7 @@ impl Varset {
         Some(Varset {
             constant: comb_obj,
             cd_set: comb_cd,
+            cd_filter: self.cd_filter | vs.cd_filter,
             ncd_set: comb_ncd,
             ty: tt,
         })
@@ -277,6 +307,7 @@ impl Varset {
                 Term::Object(obj) => Some(Varset {
                     constant: Some(obj),
                     cd_set: cd0,
+                    cd_filter: variable_bit(b.var, b.var_id),
                     ncd_set: None,
                     ty: ctx.object_type(obj),
                 }),
@@ -289,6 +320,7 @@ impl Varset {
                     Some(Varset {
                         constant: None,
                         cd_set: cd,
+                        cd_filter: variable_bit(b.var, b.var_id) | variable_bit(tv, b.term_id),
                         ncd_set: None,
                         ty: tt,
                     })
@@ -300,6 +332,7 @@ impl Varset {
                 Term::Object(obj) => Some(Varset {
                     constant: Some(obj),
                     cd_set: None,
+                    cd_filter: 0,
                     ncd_set: ncd,
                     ty: ctx.object_type(obj),
                 }),
@@ -308,6 +341,7 @@ impl Varset {
                     Some(Varset {
                         constant: None,
                         cd_set: cd,
+                        cd_filter: variable_bit(tv, b.term_id),
                         ncd_set: ncd,
                         ty: ctx.variable_type(tv, b.term_id),
                     })
@@ -322,6 +356,7 @@ impl Varset {
                     Some(Varset {
                         constant: None,
                         cd_set: cd,
+                        cd_filter: variable_bit(b.var, b.var_id),
                         ncd_set: ncd,
                         ty: ctx.variable_type(b.var, b.var_id),
                     })
@@ -399,10 +434,41 @@ enum IndexState {
     /// their members. Index positions are relative to the indexed suffix,
     /// so `prefix` is added on the way out.
     Built {
-        prefix: usize,
-        prefix_members: usize,
+        prefix: u8,
+        prefix_members: u8,
+        /// Membership filter for the whole prefix. Fits beside the bounded
+        /// counters and skips the linked scan on a definite miss.
+        prefix_filter: u32,
         ix: Rc<VarsetIndex>,
     },
+}
+
+struct VariableLookup {
+    root: Weak<Chain<Varset>>,
+    var: Variable,
+    step: usize,
+    position: usize,
+    node: Weak<Chain<Varset>>,
+}
+
+impl VariableLookup {
+    const EMPTY: Self = Self {
+        root: Weak::new(),
+        var: Variable(0),
+        step: 0,
+        position: usize::MAX,
+        node: Weak::new(),
+    };
+}
+
+thread_local! {
+    // A fixed-size weak cache adds no storage to parked bindings. The chain
+    // identity completely determines a lookup; types and the search context
+    // do not participate. Weak keys prevent address reuse, and neither keys
+    // nor values keep any class members or plan history alive.
+    static VARIABLE_LOOKUPS: RefCell<[VariableLookup; 256]> = const {
+        RefCell::new([const { VariableLookup::EMPTY }; 256])
+    };
 }
 
 /// Indexed lookup for a step-variable: scans the unindexed prefix (newest
@@ -414,10 +480,57 @@ fn lookup_var_in(
     var: Variable,
     step_id: usize,
 ) -> Option<(usize, Rc<Chain<Varset>>)> {
+    let root = varsets.as_ref()?;
+    let query = ((Rc::as_ptr(root) as usize >> 4) as u64)
+        ^ (step_id as u64).wrapping_mul(0x9e3779b97f4a7c15)
+        ^ (var.0 as u64).wrapping_mul(0x517cc1b727220a95);
+    let slot = (query.wrapping_mul(0x517cc1b727220a95) >> 56) as usize;
+    VARIABLE_LOOKUPS
+        .try_with(|cache| {
+            let Ok(mut cache) = cache.try_borrow_mut() else {
+                return lookup_var_uncached(state, varsets, var, step_id);
+            };
+            let entry = &mut cache[slot];
+            if entry.root.as_ptr() == Rc::as_ptr(root) && entry.var == var && entry.step == step_id
+            {
+                return entry.node.upgrade().map(|node| (entry.position, node));
+            }
+            let found = lookup_var_uncached(state, varsets, var, step_id);
+            *entry = VariableLookup {
+                root: Rc::downgrade(root),
+                var,
+                step: step_id,
+                position: found.as_ref().map_or(usize::MAX, |(p, _)| *p),
+                node: found
+                    .as_ref()
+                    .map_or_else(Weak::new, |(_, node)| Rc::downgrade(node)),
+            };
+            found
+        })
+        .unwrap_or_else(|_| lookup_var_uncached(state, varsets, var, step_id))
+}
+
+fn lookup_var_uncached(
+    state: &IndexState,
+    varsets: &Option<Rc<Chain<Varset>>>,
+    var: Variable,
+    step_id: usize,
+) -> Option<(usize, Rc<Chain<Varset>>)> {
     match state {
         IndexState::Small => scan_var(varsets, var, step_id, usize::MAX),
-        IndexState::Built { prefix, ix, .. } => {
-            scan_var(varsets, var, step_id, *prefix).or_else(|| {
+        IndexState::Built {
+            prefix,
+            prefix_filter,
+            ix,
+            ..
+        } => {
+            let prefix = usize::from(*prefix);
+            let found = if prefix_filter & variable_bit(var, step_id) != 0 {
+                scan_var(varsets, var, step_id, prefix)
+            } else {
+                None
+            };
+            found.or_else(|| {
                 ix.vars
                     .get(&IndexedVariable {
                         var,
@@ -441,12 +554,13 @@ fn lookup_obj_in(
 ) -> Option<(usize, Rc<Chain<Varset>>)> {
     match state {
         IndexState::Small => scan_obj(varsets, obj, usize::MAX),
-        IndexState::Built { prefix, ix, .. } => scan_obj(varsets, obj, *prefix).or_else(|| {
-            ix.objs.get(&obj).map(|&class| {
-                let (p, n) = &ix.classes[class as usize];
-                (p + prefix, n.clone())
-            })
-        }),
+        IndexState::Built { prefix, ix, .. } => scan_obj(varsets, obj, usize::from(*prefix))
+            .or_else(|| {
+                ix.objs.get(&obj).map(|&class| {
+                    let (p, n) = &ix.classes[class as usize];
+                    (p + usize::from(*prefix), n.clone())
+                })
+            }),
     }
 }
 
@@ -601,6 +715,7 @@ impl Bindings {
             IndexState::Built {
                 prefix: 0,
                 prefix_members: 0,
+                prefix_filter: 0,
                 ix: Rc::new(ix),
             }
         }
@@ -779,7 +894,7 @@ impl Bindings {
             (Term::Variable(v), term) => Binding::new(v, left_step, term, right_step, true),
             (term, Term::Variable(v)) => Binding::new(v, right_step, term, left_step, true),
         };
-        self.try_add(ctx, &[binding]).is_some()
+        self.consistent(ctx, &[binding])
     }
 
     /// Returns the possible objects for a step variable (its type-compatible
@@ -810,15 +925,15 @@ impl Bindings {
         l2: &Literal,
         id2: usize,
     ) -> bool {
-        let mut mgu = Vec::new();
+        let mut mgu = SmallVec::<[Binding; 4]>::new();
         self.affects_mgu(ctx, &mut mgu, l1, id1, l2, id2)
     }
 
     /// `affects`, collecting the unifier.
-    pub fn affects_mgu(
+    pub fn affects_mgu<B: AsRef<[Binding]> + Extend<Binding>>(
         &self,
         ctx: &TypeContext,
-        mgu: &mut Vec<Binding>,
+        mgu: &mut B,
         l1: &Literal,
         id1: usize,
         l2: &Literal,
@@ -840,18 +955,42 @@ impl Bindings {
         l2: &Literal,
         id2: usize,
     ) -> bool {
-        let mut mgu = Vec::new();
+        let mut mgu = SmallVec::<[Binding; 4]>::new();
         self.unify_mgu(ctx, &mut mgu, l1, id1, l2, id2)
     }
 
     /// `unify`, collecting the most general unifier.
-    pub fn unify_mgu(
+    pub fn unify_mgu<B: AsRef<[Binding]> + Extend<Binding>>(
         &self,
         ctx: &TypeContext,
-        mgu: &mut Vec<Binding>,
+        mgu: &mut B,
         l1: &Literal,
         id1: usize,
         l2: &Literal,
+        id2: usize,
+    ) -> bool {
+        self.unify_ref_mgu(ctx, mgu, l1.into(), id1, l2.into(), id2)
+    }
+
+    pub(crate) fn unify_ref(
+        &self,
+        ctx: &TypeContext,
+        l1: LiteralRef<'_>,
+        id1: usize,
+        l2: LiteralRef<'_>,
+        id2: usize,
+    ) -> bool {
+        let mut mgu = SmallVec::<[Binding; 4]>::new();
+        self.unify_ref_mgu(ctx, &mut mgu, l1, id1, l2, id2)
+    }
+
+    pub(crate) fn unify_ref_mgu<B: AsRef<[Binding]> + Extend<Binding>>(
+        &self,
+        ctx: &TypeContext,
+        mgu: &mut B,
+        l1: LiteralRef<'_>,
+        id1: usize,
+        l2: LiteralRef<'_>,
         id2: usize,
     ) -> bool {
         if l1.negative() != l2.negative() {
@@ -868,10 +1007,10 @@ impl Bindings {
     /// would satisfy the sign check -- 703,380 allocations over a 20,000-node
     /// lifted search.
     #[allow(clippy::too_many_arguments)]
-    fn unify_atoms(
+    fn unify_atoms<B: AsRef<[Binding]> + Extend<Binding>>(
         &self,
         ctx: &TypeContext,
-        mgu: &mut Vec<Binding>,
+        mgu: &mut B,
         a1: &crate::formula::Atom,
         id1: usize,
         a2: &crate::formula::Atom,
@@ -888,7 +1027,7 @@ impl Bindings {
         } else if g1 || g2 {
             // One literal is fully instantiated.
             let (ll, lg, idl) = if g1 { (a2, a1, id2) } else { (a1, a2, id1) };
-            let mut bind: Vec<(Variable, Object)> = Vec::new();
+            let mut bind = SmallVec::<[(Variable, Object); 4]>::new();
             for i in 0..ll.terms.len() {
                 let term1 = ll.terms[i];
                 let obj2 = lg.terms[i].as_object();
@@ -918,7 +1057,13 @@ impl Bindings {
                                     ) {
                                         return false;
                                     }
-                                    mgu.push(Binding::new(var1, idl, Term::Object(obj2), 0, true));
+                                    mgu.extend([Binding::new(
+                                        var1,
+                                        idl,
+                                        Term::Object(obj2),
+                                        0,
+                                        true,
+                                    )]);
                                 }
                             }
                             bind.push((var1, obj2));
@@ -944,7 +1089,7 @@ impl Bindings {
                         {
                             return false;
                         }
-                        mgu.push(Binding::new(v2, id2, term1, 0, true));
+                        mgu.extend([Binding::new(v2, id2, term1, 0, true)]);
                     }
                     (Term::Variable(v1), Term::Object(_)) => {
                         if !ctx
@@ -953,7 +1098,7 @@ impl Bindings {
                         {
                             return false;
                         }
-                        mgu.push(Binding::new(v1, id1, term2, id2, true));
+                        mgu.extend([Binding::new(v1, id1, term2, id2, true)]);
                     }
                     (Term::Variable(v1), Term::Variable(v2)) => {
                         if !ctx
@@ -962,13 +1107,13 @@ impl Bindings {
                         {
                             return false;
                         }
-                        mgu.push(Binding::new(v1, id1, term2, id2, true));
+                        mgu.extend([Binding::new(v1, id1, term2, id2, true)]);
                     }
                 }
             }
         }
         // Unification must be consistent with current bindings.
-        self.try_add(ctx, mgu).is_some()
+        self.consistent(ctx, mgu.as_ref())
     }
 
     /// Adds `new_bindings`, returning the resulting collection or `None` if
@@ -983,7 +1128,7 @@ impl Bindings {
         if new_bindings.is_empty() || test_only {
             // Consistency-only: confirm the bindings are consistent, but reuse
             // the existing collection.
-            return self.try_add(ctx, new_bindings).map(|_| self.clone());
+            return self.consistent(ctx, new_bindings).then(|| self.clone());
         }
         self.try_add(ctx, new_bindings)
             .map(|(varsets, high_step, num_varsets)| {
@@ -1003,12 +1148,13 @@ impl Bindings {
                     Some(IndexState::Built {
                         prefix,
                         prefix_members,
+                        prefix_filter,
                         ix,
                     }) => {
                         let added = num_varsets - self.num_varsets;
-                        let p = prefix + added;
+                        let p = usize::from(*prefix) + added;
                         if p <= MAX_INDEX_PREFIX {
-                            let members = prefix_members
+                            let members = usize::from(*prefix_members)
                                 + chain::iter(&varsets)
                                     .take(added)
                                     .map(|vs| {
@@ -1017,8 +1163,11 @@ impl Bindings {
                                     })
                                     .sum::<usize>();
                             (members <= MAX_PREFIX_MEMBERS).then(|| IndexState::Built {
-                                prefix: p,
-                                prefix_members: members,
+                                prefix: u8::try_from(p).expect("prefix cap fits u8"),
+                                prefix_members: u8::try_from(members).expect("member cap fits u8"),
+                                prefix_filter: chain::iter(&varsets)
+                                    .take(added)
+                                    .fold(*prefix_filter, |filter, vs| filter | vs.cd_filter),
                                 ix: ix.clone(),
                             })
                         } else {
@@ -1036,11 +1185,81 @@ impl Bindings {
             })
     }
 
+    /// A single constraint needs only a feasibility verdict, not a temporary
+    /// persistent class. In batches, earlier constraints are materialized so
+    /// the final check sees every preceding equality and inequality.
+    fn consistent(&self, ctx: &TypeContext, bindings: &[Binding]) -> bool {
+        let [bind] = bindings else {
+            return bindings.is_empty() || self.try_add_impl::<false>(ctx, bindings).is_some();
+        };
+        self.with_index_state(|state| {
+            let left = lookup_var_in(state, &self.varsets, bind.var, bind.var_id);
+            let right = match bind.term {
+                Term::Object(object) => lookup_obj_in(state, &self.varsets, object),
+                Term::Variable(var) => lookup_var_in(state, &self.varsets, var, bind.term_id),
+            };
+            Self::constraint_possible(ctx, bind, &left, &right)
+        })
+    }
+
+    fn constraint_possible(
+        ctx: &TypeContext,
+        bind: &Binding,
+        left: &Option<(usize, Rc<Chain<Varset>>)>,
+        right: &Option<(usize, Rc<Chain<Varset>>)>,
+    ) -> bool {
+        if let (Some((a, _)), Some((b, _))) = (left, right) {
+            if a == b {
+                return bind.equality;
+            }
+        }
+        if !bind.equality {
+            return true;
+        }
+        match (left, right) {
+            (None, None) => match bind.term {
+                // As in Varset::make, literal unification checks the
+                // declared variable/object types before reaching here.
+                Term::Object(_) => true,
+                Term::Variable(var) => ctx
+                    .most_specific(
+                        ctx.variable_type(bind.var, bind.var_id),
+                        ctx.variable_type(var, bind.term_id),
+                    )
+                    .is_some(),
+            },
+            (None, Some((_, node))) => node
+                .head
+                .type_with_var(ctx, bind.var, bind.var_id)
+                .is_some(),
+            (Some((_, node)), None) => match bind.term {
+                Term::Object(object) => node.head.add_object(ctx, object).is_some(),
+                Term::Variable(var) => node.head.type_with_var(ctx, var, bind.term_id).is_some(),
+            },
+            (Some((_, a)), Some((_, b))) => {
+                a.head.combined_type(ctx, &b.head).is_some()
+                    && chain::iter(&b.head.cd_set).all(|&(var, id)| !a.head.excludes_var(var, id))
+                    && chain::iter(&b.head.ncd_set).all(|&(var, id)| !a.head.includes_var(var, id))
+            }
+        }
+    }
+
     /// Computes the varsets/high-step/length that would result from adding
     /// `new_bindings`, or `None` if inconsistent. Shared by [`Bindings::add`]
     /// (which wraps the result in an `Rc`) and the consistency checks in
     /// `unify`/`affects`.
     fn try_add(&self, ctx: &TypeContext, new_bindings: &[Binding]) -> Option<AddedVarsets> {
+        self.try_add_impl::<true>(ctx, new_bindings)
+    }
+
+    /// Consistency probes need earlier constraints materialized for dependent
+    /// lookups, but their final constraint has no consumer. Validate it against
+    /// the accumulated classes without allocating another temporary class.
+    fn try_add_impl<const MATERIALIZE_LAST: bool>(
+        &self,
+        ctx: &TypeContext,
+        new_bindings: &[Binding],
+    ) -> Option<AddedVarsets> {
         if new_bindings.is_empty() {
             return Some((self.varsets.clone(), self.high_step, self.num_varsets));
         }
@@ -1093,7 +1312,7 @@ impl Bindings {
             None
         };
 
-        for bind in new_bindings.iter() {
+        for (binding_index, bind) in new_bindings.iter().enumerate() {
             // Resolve the varsets of the variable and the term.
             let vs1 = find_var(&varsets, delta, bind.var, bind.var_id);
             if bind.var_id > high_step {
@@ -1109,6 +1328,14 @@ impl Bindings {
                     found
                 }
             };
+
+            if !MATERIALIZE_LAST && binding_index + 1 == new_bindings.len() {
+                return Self::constraint_possible(ctx, bind, &vs1, &vs2).then_some((
+                    varsets,
+                    high_step,
+                    self.num_varsets + delta,
+                ));
+            }
 
             if bind.equality {
                 let comb = match (&vs1, &vs2) {
@@ -1232,13 +1459,13 @@ pub enum PatTerm {
 #[derive(Debug)]
 pub struct AtomPattern {
     /// Pattern positions, parallel to the atom's term list.
-    terms: Vec<PatTerm>,
+    terms: SmallVec<[PatTerm; 4]>,
     /// Per-class constants excluded by non-codesignation constraints.
-    excluded: Vec<Vec<Object>>,
+    excluded: SmallVec<[Vec<Object>; 4]>,
     /// Class pairs that must not be assigned the same object.
-    ncd_pairs: Vec<(u8, u8)>,
+    ncd_pairs: SmallVec<[(u8, u8); 4]>,
     /// Scratch class assignment reused across candidates.
-    assignment: Vec<Option<Object>>,
+    assignment: SmallVec<[Option<Object>; 4]>,
 }
 
 /// Step-independent identity of all constraints used by an atom matcher.
@@ -1315,15 +1542,15 @@ impl AtomPattern {
     }
 
     pub(crate) fn table_cache_key(&self) -> AtomPatternKey {
-        let mut excluded = self.excluded.clone();
+        let mut excluded = self.excluded.to_vec();
         for values in &mut excluded {
             values.sort_unstable();
             values.dedup();
         }
         AtomPatternKey {
-            terms: self.terms.clone(),
+            terms: self.terms.to_vec(),
             excluded,
-            ncd_pairs: self.ncd_pairs.clone(),
+            ncd_pairs: self.ncd_pairs.to_vec(),
         }
     }
 
@@ -1410,15 +1637,19 @@ impl AtomPattern {
         if !self.is_fully_bound() {
             return None;
         }
-        Some(
-            self.terms
-                .iter()
-                .map(|pt| match pt {
-                    PatTerm::Obj(o) => Term::Object(*o),
-                    PatTerm::Var { .. } => unreachable!("checked fully bound above"),
-                })
-                .collect(),
-        )
+        let mut terms = Vec::new();
+        self.copy_object_terms(&mut terms);
+        Some(terms)
+    }
+
+    /// Copy a fully bound pattern into reusable lookup storage. The exact-size
+    /// iterator lets the vector reserve once before writing the terms.
+    pub(crate) fn copy_object_terms(&self, terms: &mut Vec<Term>) {
+        terms.clear();
+        terms.extend(self.terms.iter().map(|pt| match pt {
+            PatTerm::Obj(o) => Term::Object(*o),
+            PatTerm::Var { .. } => unreachable!("pattern must be fully bound"),
+        }));
     }
 
     /// The argument positions the pattern fixes to an object. These are the
@@ -1542,18 +1773,24 @@ impl Bindings {
             Fresh(Variable),
         }
         let state = self.index_state();
-        let mut pat_terms = Vec::with_capacity(terms.len());
-        let mut classes: Vec<ClassKey> = Vec::new();
-        let mut class_nodes: Vec<Option<Rc<Chain<Varset>>>> = Vec::new();
+        let mut pat_terms = SmallVec::with_capacity(terms.len());
+        let mut classes: SmallVec<[ClassKey; 4]> = SmallVec::new();
+        let mut class_nodes: SmallVec<[Option<Rc<Chain<Varset>>>; 4]> = SmallVec::new();
         for &t in terms {
-            match self.binding(t, step_id) {
+            match t {
                 Term::Object(o) => pat_terms.push(PatTerm::Obj(o)),
                 Term::Variable(v) => {
+                    // Resolve once against the already-borrowed lookup state;
+                    // an unbound variable used to walk the prefix twice.
                     let found = if step_id <= self.high_step {
-                        self.find_var_node(v, step_id)
+                        lookup_var_in(&state, &self.varsets, v, step_id)
                     } else {
                         None
                     };
+                    if let Some(object) = found.as_ref().and_then(|(_, n)| n.head.constant) {
+                        pat_terms.push(PatTerm::Obj(object));
+                        continue;
+                    }
                     let key = match &found {
                         Some((p, _)) => ClassKey::Set(*p),
                         None => ClassKey::Fresh(v),
@@ -1584,7 +1821,8 @@ impl Bindings {
         // chains answer through the index's `ncd_constants` table; short ones
         // scan the (few) chain entries directly. Stale (shadowed) entries
         // carry subsets of the authoritative lists, so both are sound.
-        let mut excluded: Vec<Vec<Object>> = vec![Vec::new(); classes.len()];
+        let mut excluded: SmallVec<[Vec<Object>; 4]> =
+            (0..classes.len()).map(|_| Vec::new()).collect();
         // Direct scan of pinned chain entries against the classes; `limit`
         // restricts it to the newest `limit` varsets (unindexed prefix), or the
         // whole chain for `usize::MAX`. Exclusions are a union over entries, so
@@ -1595,6 +1833,9 @@ impl Bindings {
             }
             for vs in chain::iter(&self.varsets).take(limit) {
                 let Some(c) = vs.constant else { continue };
+                if vs.ncd_set.is_none() {
+                    continue;
+                }
                 for (ci, key) in classes.iter().enumerate() {
                     if excluded[ci].contains(&c) {
                         continue;
@@ -1616,26 +1857,30 @@ impl Bindings {
         match &state {
             IndexState::Built { prefix, ix, .. } => {
                 // Entries newer than the index answer by scan…
-                scan_excluded(*prefix);
+                scan_excluded(usize::from(*prefix));
                 // …the indexed rest through the `ncd_constants` table.
-                for (ci, key) in classes.iter().enumerate() {
-                    match key {
-                        ClassKey::Fresh(v) => {
-                            if let Some(cs) = ix.ncd_constants.get(&(*v, step_id)) {
-                                for c in cs {
-                                    if !excluded[ci].contains(c) {
-                                        excluded[ci].push(*c);
-                                    }
-                                }
-                            }
-                        }
-                        ClassKey::Set(_) => {
-                            let node = class_nodes[ci].as_ref().unwrap();
-                            for sv in chain::iter(&node.head.cd_set) {
-                                if let Some(cs) = ix.ncd_constants.get(sv) {
+                // An empty table cannot exclude any object, even when a
+                // pattern class has many codesignated members.
+                if !ix.ncd_constants.is_empty() {
+                    for (ci, key) in classes.iter().enumerate() {
+                        match key {
+                            ClassKey::Fresh(v) => {
+                                if let Some(cs) = ix.ncd_constants.get(&(*v, step_id)) {
                                     for c in cs {
                                         if !excluded[ci].contains(c) {
                                             excluded[ci].push(*c);
+                                        }
+                                    }
+                                }
+                            }
+                            ClassKey::Set(_) => {
+                                let node = class_nodes[ci].as_ref().unwrap();
+                                for sv in chain::iter(&node.head.cd_set) {
+                                    if let Some(cs) = ix.ncd_constants.get(sv) {
+                                        for c in cs {
+                                            if !excluded[ci].contains(c) {
+                                                excluded[ci].push(*c);
+                                            }
                                         }
                                     }
                                 }
@@ -1648,7 +1893,7 @@ impl Bindings {
         }
         // Pairwise non-codesignation between the atom's classes: a candidate
         // may not assign such a pair the same object.
-        let mut ncd_pairs: Vec<(u8, u8)> = Vec::new();
+        let mut ncd_pairs: SmallVec<[(u8, u8); 4]> = SmallVec::new();
         for (ci, _) in classes.iter().enumerate() {
             let Some(n_i) = &class_nodes[ci] else {
                 continue;
@@ -1670,7 +1915,7 @@ impl Bindings {
             terms: pat_terms,
             excluded,
             ncd_pairs,
-            assignment: vec![None; num_classes],
+            assignment: (0..num_classes).map(|_| None).collect(),
         }
     }
 }
@@ -1723,6 +1968,246 @@ mod tests {
             IndexState::Built { prefix: 0, .. }
         ));
         result
+    }
+
+    #[test]
+    fn weak_variable_lookups_preserve_siblings_misses_and_release_histories() {
+        with_context(|ctx| {
+            let parent = indexed_bindings(ctx);
+            let mut left = parent.clone();
+            let mut right = parent.clone();
+            for step in 20..26 {
+                left = left
+                    .add(
+                        ctx,
+                        &[Binding::new(
+                            Variable(0),
+                            step,
+                            Term::Object(Object(0)),
+                            0,
+                            true,
+                        )],
+                        false,
+                    )
+                    .unwrap();
+                right = right
+                    .add(
+                        ctx,
+                        &[Binding::new(
+                            Variable(0),
+                            step,
+                            Term::Object(Object(1)),
+                            0,
+                            true,
+                        )],
+                        false,
+                    )
+                    .unwrap();
+            }
+            assert!(matches!(
+                left.index_state(),
+                IndexState::Built { prefix: 4.., .. }
+            ));
+            let weak_root = Rc::downgrade(left.varsets.as_ref().unwrap());
+            let weak_members =
+                Rc::downgrade(left.varsets.as_ref().unwrap().head.cd_set.as_ref().unwrap());
+            for bindings in [&left, &right, &left, &parent, &right] {
+                for _ in 0..3 {
+                    assert_lookups(bindings);
+                    // Fill and collide every slot, including full-width IDs
+                    // and misses, then revisit the original hit.
+                    for step in (0..512).chain([usize::MAX, usize::MAX - 1]) {
+                        let found = bindings.find_var_node(Variable(2), step);
+                        assert!(found.is_none());
+                    }
+                    assert_lookups(bindings);
+                }
+            }
+            // Leave an entry for left's head in the cache before dropping it.
+            assert_eq!(
+                left.binding(Term::Variable(Variable(0)), 25),
+                Term::Object(Object(0))
+            );
+            assert_eq!(Rc::strong_count(left.varsets.as_ref().unwrap()), 1);
+            drop(left);
+            assert!(weak_root.upgrade().is_none());
+            assert!(weak_members.upgrade().is_none());
+        });
+    }
+
+    #[test]
+    fn single_constraint_checks_match_materialization_without_allocating() {
+        struct TypedVariables([Type; 5]);
+        impl StepVarTypes for TypedVariables {
+            fn var_type(&self, var: Variable, step: usize) -> Type {
+                self.0[(var.0 as usize + step % 5) % 5]
+            }
+        }
+        let mut types = Types::new();
+        let a = types.add_type("a");
+        let b = types.add_type("b");
+        let sub_a = types.add_type("sub-a");
+        types.add_supertype(sub_a, a);
+        let either = types.union_type([a, b].into_iter().collect());
+        let constants = TermTable::new();
+        let mut objects = TermTable::with_parent(&constants);
+        for (name, ty) in [("a", a), ("b", b), ("sub-a", sub_a)] {
+            objects.add_object(name, ty);
+        }
+        let vars = TypedVariables([OBJECT, a, b, sub_a, either]);
+        let ctx = TypeContext {
+            types: &types,
+            objects: &objects,
+            constants: &constants,
+            step_vars: &vars,
+        };
+        let ids = [0, 1, 2, 65536, usize::MAX];
+        let mut seed = 0x1c2f75a46d9b03e8_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut branches = vec![Bindings::empty(); 8];
+        for _ in 0..800 {
+            let slot = next() as usize % branches.len();
+            let parent = &branches[slot];
+            parent.index_state(); // Lazy index construction is not the probe.
+            let mut last = None;
+            for _ in 0..12 {
+                let term = if next() % 3 == 0 {
+                    Term::Object(Object((next() % 3) as u32))
+                } else {
+                    Term::Variable(Variable((next() % 5) as u32))
+                };
+                let binding = Binding::new(
+                    Variable((next() % 5) as u32),
+                    ids[next() as usize % ids.len()],
+                    term,
+                    ids[next() as usize % ids.len()],
+                    next() & 1 == 0,
+                );
+                let expected = parent.try_add(&ctx, &[binding]).is_some();
+                let (actual, allocations) = crate::alloc_test::allocations_during(|| {
+                    parent.add(&ctx, &[binding], true).is_some()
+                });
+                assert_eq!(actual, expected, "{binding:?} in {parent:?}");
+                assert_eq!(allocations, 0);
+                // Repeated and opposing constraints make the final verdict
+                // depend on the classes built earlier in this batch.
+                let mut batch = vec![binding];
+                for _ in 0..5 {
+                    let previous = batch[next() as usize % batch.len()];
+                    batch.push(Binding {
+                        var: Variable((next() % 5) as u32),
+                        var_id: ids[next() as usize % ids.len()],
+                        equality: !previous.equality,
+                        ..previous
+                    });
+                    assert_eq!(
+                        parent.consistent(&ctx, &batch),
+                        parent.try_add(&ctx, &batch).is_some(),
+                        "batch {batch:?} in {parent:?}"
+                    );
+                }
+                if expected {
+                    last = Some(binding);
+                }
+            }
+            if let Some(binding) = last {
+                let child = parent.add(&ctx, &[binding], false).unwrap();
+                let destination = next() as usize % branches.len();
+                branches[destination] = child;
+            }
+        }
+    }
+
+    #[test]
+    fn batch_feasibility_does_not_allocate_the_final_class() {
+        with_context(|ctx| {
+            let parent = Bindings::empty();
+            let constraints = [
+                Binding::new(Variable(0), 1, Term::Object(Object(0)), 0, true),
+                Binding::new(Variable(0), 2, Term::Object(Object(1)), 0, true),
+            ];
+            let (possible, probe_allocations) =
+                crate::alloc_test::allocations_during(|| parent.consistent(ctx, &constraints));
+            let (materialized, full_allocations) =
+                crate::alloc_test::allocations_during(|| parent.try_add(ctx, &constraints));
+            assert!(possible && materialized.is_some());
+            assert!(probe_allocations < full_allocations);
+            // The same variable gets incompatible constants in the final check.
+            let contradictory = [
+                constraints[0],
+                Binding {
+                    var_id: 1,
+                    ..constraints[1]
+                },
+            ];
+            assert!(!parent.consistent(ctx, &contradictory));
+        });
+    }
+
+    #[test]
+    fn large_patterns_preserve_equality_exclusions_and_inequalities() {
+        with_context(|ctx| {
+            let mut constraints: Vec<_> = (0..6)
+                .map(|i| Binding::new(Variable(i), 1, Term::Variable(Variable(i + 1)), 1, false))
+                .collect();
+            constraints.push(Binding::new(
+                Variable(0),
+                1,
+                Term::Object(Object(0)),
+                0,
+                false,
+            ));
+            let bindings = Bindings::empty().add(ctx, &constraints, false).unwrap();
+            let terms: Vec<_> = (0..7)
+                .chain([0])
+                .map(|i| Term::Variable(Variable(i)))
+                .collect();
+            let atom = crate::formula::Atom {
+                predicate: crate::predicates::Predicate(0),
+                terms,
+            };
+            let mut pattern = bindings.resolve_pattern(ctx, &atom.terms, 1);
+            // Exceeds all inline capacities, including six non-codesignation
+            // pairs. Compare with full unification for every object assignment.
+            for mut tuple in 0..3usize.pow(7) {
+                let mut terms = Vec::new();
+                for _ in 0..7 {
+                    terms.push(Term::Object(Object((tuple % 3) as u32)));
+                    tuple /= 3;
+                }
+                terms.push(terms[0]);
+                let expected = bindings.unify(
+                    ctx,
+                    &Literal::Atom(atom.clone()),
+                    1,
+                    &Literal::Atom(crate::formula::Atom {
+                        predicate: atom.predicate,
+                        terms: terms.clone(),
+                    }),
+                    0,
+                );
+                assert_eq!(pattern.matches(ctx, &terms), expected);
+                terms[7] = Term::Object(Object((terms[0].as_object().0 + 1) % 3));
+                assert!(!pattern.matches(ctx, &terms), "repeated class must agree");
+            }
+            let pins: Vec<_> = (0..7)
+                .map(|i| Binding::new(Variable(i), 1, Term::Object(Object(i % 2 + 1)), 0, true))
+                .collect();
+            let bound = bindings.add(ctx, &pins, false).unwrap();
+            let pattern = bound.resolve_pattern(ctx, &atom.terms, 1);
+            assert_eq!(
+                pattern.object_terms().unwrap(),
+                (0..7)
+                    .chain([0])
+                    .map(|i| Term::Object(Object(i % 2 + 1)))
+                    .collect::<Vec<_>>()
+            );
+        });
     }
 
     #[test]
@@ -1870,10 +2355,22 @@ mod tests {
         };
         for step in 0..=bindings.high_step + 1 {
             for var in [Variable(0), Variable(1), Variable(2)] {
-                same(
-                    bindings.find_var_node(var, step),
-                    scan_var(&bindings.varsets, var, step, usize::MAX),
-                );
+                same(bindings.find_var_node(var, step), {
+                    // Independent of both the index and the membership
+                    // filter: a stale filter must never hide a member.
+                    let mut node = bindings.varsets.as_ref();
+                    let mut pos = 0;
+                    let mut found = None;
+                    while let Some(current) = node {
+                        if chain::iter(&current.head.cd_set).any(|sv| *sv == (var, step)) {
+                            found = Some((pos, current.clone()));
+                            break;
+                        }
+                        pos += 1;
+                        node = current.tail.as_ref();
+                    }
+                    found
+                });
             }
         }
         for obj in [Object(0), Object(1), Object(2)] {
@@ -1992,7 +2489,7 @@ mod tests {
                     assert_lookups(&bindings);
                     assert!(matches!(bindings.index_state(), IndexState::Built {
                         prefix: p, prefix_members: m, ..
-                    } if p == prefix && m == members));
+                    } if usize::from(p) == prefix && usize::from(m) == members));
                 }
                 assert!(rebuilds > 0);
                 assert_lookups(&parent);

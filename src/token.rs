@@ -64,10 +64,10 @@ struct Scratch {
 impl TokenTable {
     /// `add` holds additive costs from the initial state; `requirements` the
     /// preconditions (with effect conditions) of each operator effect.
-    pub fn new(
+    pub fn new<R: AsRef<[Fact]>>(
         task: &Task,
         add: &[Vec<f32>],
-        requirements: &[Vec<Vec<Fact>>],
+        requirements: &[Vec<R>],
         costs: &[f32],
     ) -> Self {
         let mut offset = Vec::with_capacity(task.variables.len() + 1);
@@ -130,7 +130,7 @@ impl TokenTable {
                 let fact = Fact::new(effect.variable, effect.post);
                 produced.push((index(fact), e as u32));
                 let mut cost = costs[o];
-                for requirement in &requirements[o][e] {
+                for requirement in requirements[o][e].as_ref() {
                     if requirement.variable != effect.variable {
                         cost += add[requirement.variable][requirement.value];
                     }

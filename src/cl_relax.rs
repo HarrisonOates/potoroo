@@ -67,9 +67,9 @@ pub struct CompiledRelaxation {
 impl CompiledRelaxation {
     /// `effect_requirements[o][e]` are the facts effect `e` of operator `o`
     /// needs: the operator's preconditions and the effect's conditions.
-    pub fn new(
+    pub fn new<R: AsRef<[Fact]>>(
         task: &Task,
-        effect_requirements: &[Vec<Vec<Fact>>],
+        effect_requirements: &[Vec<R>],
         action_cost: ActionCost,
     ) -> Self {
         let mut offsets = Vec::with_capacity(task.variables.len());
@@ -86,6 +86,7 @@ impl CompiledRelaxation {
             for (effect_index, effect) in operator.effects.iter().enumerate() {
                 let mut preconditions: Vec<usize> = effect_requirements[operator_index]
                     [effect_index]
+                    .as_ref()
                     .iter()
                     .map(|&fact| encode(fact))
                     .collect();

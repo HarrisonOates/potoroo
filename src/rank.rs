@@ -224,6 +224,20 @@ impl Rank {
         }
     }
 
+    /// One numeric score, optionally followed by an exact FIFO/LIFO ID.
+    pub(crate) fn score_queue_key(&self) -> Option<(f32, u8)> {
+        if self.saved_primary || (self.fifo | self.lifo) & 1 != 0 {
+            return None;
+        }
+        let tie = match (self.len, self.fifo, self.lifo) {
+            (1, 0, 0) => 0,
+            (2, 2, 0) => 1,
+            (2, 0, 2) => 2,
+            _ => return None,
+        };
+        Some((self.terms[0], tie))
+    }
+
     pub(crate) fn primary(&self, plan_id: usize) -> RankTerm {
         self.term(0, &|| plan_id)
     }
@@ -239,6 +253,32 @@ impl Rank {
         self_id: impl Fn() -> usize,
         other_id: impl Fn() -> usize,
     ) -> Ordering {
+        // A queue normally contains ranks from one heuristic, with identical
+        // score/ID positions. Compare that layout directly, without expanding
+        // each score into a tagged RankTerm or checking for missing terms.
+        if self.len == other.len
+            && self.fifo == other.fifo
+            && self.lifo == other.lifo
+            && !self.saved_primary
+            && !other.saved_primary
+        {
+            for i in 0..self.len as usize {
+                let bit = 1 << i;
+                let ordering = if (self.fifo | self.lifo) & bit == 0 {
+                    let (a, b) = (self.terms[i], other.terms[i]);
+                    a.partial_cmp(&b)
+                        .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
+                } else if self.fifo & bit != 0 {
+                    self_id().cmp(&other_id())
+                } else {
+                    other_id().cmp(&self_id())
+                };
+                if ordering != Ordering::Equal {
+                    return ordering.reverse();
+                }
+            }
+            return Ordering::Equal;
+        }
         let n = self.len.max(other.len) as usize;
         for i in 0..n {
             let ordering = self.term(i, &self_id).cmp(&other.term(i, &other_id));

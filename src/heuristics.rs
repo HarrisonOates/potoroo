@@ -6,7 +6,7 @@ use crate::compile::CompiledProblem;
 use crate::external::{self, FdHeuristic, HResult};
 use crate::flaws::Flaw;
 use crate::plan::Plan;
-use crate::planning_graph::{formula_value, PlanningGraph};
+use crate::planning_graph::{shared_formula_value, PlanningGraph};
 use crate::predicates::PredicateTable;
 use crate::rank::Rank;
 use crate::search::SearchContext;
@@ -369,6 +369,14 @@ impl Heuristic {
         (rank.to_vec(), grank.to_vec())
     }
 
+    /// Eager score queues can keep an optional FIFO/LIFO tiebreaker in padding.
+    pub(crate) fn score_queue(&self) -> bool {
+        match self.h.as_slice() {
+            [score] | [score, HVal::Fifo | HVal::Lifo] => !matches!(score, HVal::Lifo | HVal::Fifo),
+            _ => false,
+        }
+    }
+
     /// Evaluate once into the two inline queue ranks. The vector-returning
     /// public APIs above are diagnostic compatibility wrappers; search uses
     /// these ranks directly without allocating temporary score vectors.
@@ -436,28 +444,7 @@ impl Heuristic {
                     let pg = pg.expect("ADD heuristic requires a planning graph");
                     if !add_done {
                         add_done = true;
-                        for oc in chain::iter(plan.open_conds()) {
-                            let (v, _vs) = formula_value(
-                                pg,
-                                predicates,
-                                ctx,
-                                plan,
-                                &oc.condition,
-                                oc.step_id,
-                                false,
-                            );
-                            add_cost += v.add_cost();
-                            add_work = saturating_sum(add_work, v.add_work());
-                            // Both accumulators pegged: every downstream value
-                            // is already decided (cost ranks read only the
-                            // `< int_max_f` threshold, work is saturated), so
-                            // skip the remaining open conditions. Dead-end
-                            // children hit this on their first unreachable
-                            // condition — the newest, scanned first.
-                            if add_cost >= int_max_f && add_work == i32::MAX {
-                                break;
-                            }
-                        }
+                        (add_cost, add_work) = pg.additive_plan_value(predicates, ctx, plan);
                     }
                     let cost_fin = add_cost < int_max_f;
                     let work_fin = add_work < i32::MAX;
@@ -491,7 +478,7 @@ impl Heuristic {
                     if !addr_done {
                         addr_done = true;
                         for oc in chain::iter(plan.open_conds()) {
-                            let (v, _vs) = formula_value(
+                            let (v, _vs) = shared_formula_value(
                                 pg,
                                 predicates,
                                 ctx,
@@ -1314,7 +1301,7 @@ impl FlawSelectionOrder {
                             }
                             OrderType::Lc | OrderType::Mc | OrderType::Lw | OrderType::Mw => {
                                 let pg = pg.expect("cost/work flaw order needs a planning graph");
-                                let (h, _hs) = formula_value(
+                                let (h, _hs) = shared_formula_value(
                                     pg,
                                     predicates,
                                     &tctx,

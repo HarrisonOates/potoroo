@@ -145,10 +145,10 @@ impl FlowTable {
     /// `add` holds additive costs from the initial state, `requirements` the
     /// preconditions (with effect conditions) of each operator effect, and
     /// `costs` each operator's resolved cost.
-    pub fn new(
+    pub fn new<R: AsRef<[Fact]>>(
         task: &Task,
         add: &[Vec<f32>],
-        requirements: &[Vec<Vec<Fact>>],
+        requirements: &[Vec<R>],
         costs: &[f32],
     ) -> Self {
         let n = task.variables.len();
@@ -187,7 +187,7 @@ impl FlowTable {
                     conditional: !effect.conditions.is_empty(),
                 });
                 let mut cost = costs[o];
-                for requirement in &requirements[o][e] {
+                for requirement in requirements[o][e].as_ref() {
                     if requirement.variable != v {
                         cost += add[requirement.variable][requirement.value];
                     }

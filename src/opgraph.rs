@@ -710,7 +710,7 @@ fn theorem_four(
         if recursion
             .root_links
             .iter()
-            .any(|link| link == &unsafe_.link)
+            .any(|link| link == &*unsafe_.link)
         {
             return false;
         }

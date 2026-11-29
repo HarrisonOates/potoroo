@@ -32,6 +32,20 @@ pub(crate) fn resolve(t: Term, subst: &[Option<Object>]) -> Term {
 }
 
 pub(crate) fn instantiate_formula(f: &Rc<Formula>, subst: &[Option<Object>]) -> Rc<Formula> {
+    instantiate_formula_impl::<false>(f, subst)
+}
+
+/// Ground search can decide constant comparisons once during construction.
+/// Keep the planning graph's substitution path unchanged: its tuple evaluator
+/// deliberately relaxes comparisons and checks consistency separately.
+pub(crate) fn instantiate_ground_formula(f: &Rc<Formula>, subst: &[Option<Object>]) -> Rc<Formula> {
+    instantiate_formula_impl::<true>(f, subst)
+}
+
+fn instantiate_formula_impl<const FOLD: bool>(
+    f: &Rc<Formula>,
+    subst: &[Option<Object>],
+) -> Rc<Formula> {
     match f.as_ref() {
         Formula::True | Formula::False => f.clone(),
         Formula::Atom(a) => Rc::new(Formula::Atom(instantiate_atom(a, subst))),
@@ -41,36 +55,64 @@ pub(crate) fn instantiate_formula(f: &Rc<Formula>, subst: &[Option<Object>]) -> 
             left_id,
             right,
             right_id,
-        } => Rc::new(Formula::Equality {
-            left: resolve(*left, subst),
-            left_id: *left_id,
-            right: resolve(*right, subst),
-            right_id: *right_id,
-        }),
+        } => {
+            let left = resolve(*left, subst);
+            let right = resolve(*right, subst);
+            Rc::new(match (left, right) {
+                (Term::Object(a), Term::Object(b)) if FOLD => {
+                    if a == b {
+                        Formula::True
+                    } else {
+                        Formula::False
+                    }
+                }
+                _ => Formula::Equality {
+                    left,
+                    left_id: *left_id,
+                    right,
+                    right_id: *right_id,
+                },
+            })
+        }
         Formula::Inequality {
             left,
             left_id,
             right,
             right_id,
-        } => Rc::new(Formula::Inequality {
-            left: resolve(*left, subst),
-            left_id: *left_id,
-            right: resolve(*right, subst),
-            right_id: *right_id,
-        }),
-        Formula::Conjunction(cs) => {
-            Formula::conjoin_all(cs.iter().map(|c| instantiate_formula(c, subst)))
+        } => {
+            let left = resolve(*left, subst);
+            let right = resolve(*right, subst);
+            Rc::new(match (left, right) {
+                (Term::Object(a), Term::Object(b)) if FOLD => {
+                    if a != b {
+                        Formula::True
+                    } else {
+                        Formula::False
+                    }
+                }
+                _ => Formula::Inequality {
+                    left,
+                    left_id: *left_id,
+                    right,
+                    right_id: *right_id,
+                },
+            })
         }
-        Formula::Disjunction(ds) => {
-            Formula::disjoin_all(ds.iter().map(|d| instantiate_formula(d, subst)))
-        }
+        Formula::Conjunction(cs) => Formula::conjoin_all(
+            cs.iter()
+                .map(|c| instantiate_formula_impl::<FOLD>(c, subst)),
+        ),
+        Formula::Disjunction(ds) => Formula::disjoin_all(
+            ds.iter()
+                .map(|d| instantiate_formula_impl::<FOLD>(d, subst)),
+        ),
         Formula::Exists { params, body } => Rc::new(Formula::Exists {
             params: params.clone(),
-            body: instantiate_formula(body, subst),
+            body: instantiate_formula_impl::<FOLD>(body, subst),
         }),
         Formula::Forall { params, body } => Rc::new(Formula::Forall {
             params: params.clone(),
-            body: instantiate_formula(body, subst),
+            body: instantiate_formula_impl::<FOLD>(body, subst),
         }),
     }
 }
@@ -83,16 +125,24 @@ pub(crate) fn instantiate_atom(a: &Atom, subst: &[Option<Object>]) -> Atom {
 }
 
 pub(crate) fn instantiate_effect(e: &Effect, subst: &[Option<Object>]) -> Effect {
+    instantiate_effect_impl::<false>(e, subst)
+}
+
+pub(crate) fn instantiate_ground_effect(e: &Effect, subst: &[Option<Object>]) -> Effect {
+    instantiate_effect_impl::<true>(e, subst)
+}
+
+fn instantiate_effect_impl<const FOLD: bool>(e: &Effect, subst: &[Option<Object>]) -> Effect {
     let literal = match &e.literal {
         Literal::Atom(a) => Literal::Atom(instantiate_atom(a, subst)),
         Literal::Negation(a) => Literal::Negation(instantiate_atom(a, subst)),
     };
     Effect {
         parameters: e.parameters.clone(),
-        condition: instantiate_formula(&e.condition, subst),
+        condition: instantiate_formula_impl::<FOLD>(&e.condition, subst),
         literal,
         when: e.when,
-        link_condition: instantiate_formula(&e.link_condition, subst),
+        link_condition: instantiate_formula_impl::<FOLD>(&e.link_condition, subst),
     }
 }
 
@@ -243,5 +293,100 @@ fn expand_quantifier(
             }
             odometer[digit] = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instantiated_comparisons_fold_only_when_both_terms_are_objects() {
+        let x = Term::Variable(Variable(0));
+        let y = Term::Variable(Variable(1));
+        for equal in [false, true] {
+            let formula = Rc::new(if equal {
+                Formula::Equality {
+                    left: x,
+                    left_id: Some(3),
+                    right: y,
+                    right_id: Some(8),
+                }
+            } else {
+                Formula::Inequality {
+                    left: x,
+                    left_id: Some(3),
+                    right: y,
+                    right_id: Some(8),
+                }
+            });
+            for (a, b) in [(Object(0), Object(0)), (Object(0), Object(1))] {
+                let folded = instantiate_ground_formula(&formula, &[Some(a), Some(b)]);
+                assert_eq!(folded.tautology(), (a == b) == equal);
+                assert_eq!(folded.contradiction(), (a == b) != equal);
+            }
+            let partial = instantiate_ground_formula(&formula, &[Some(Object(0)), None]);
+            match partial.as_ref() {
+                Formula::Equality {
+                    left,
+                    left_id,
+                    right,
+                    right_id,
+                }
+                | Formula::Inequality {
+                    left,
+                    left_id,
+                    right,
+                    right_id,
+                } => {
+                    assert_eq!((*left, *right), (Term::Object(Object(0)), y));
+                    assert_eq!((*left_id, *right_id), (Some(3), Some(8)));
+                    assert_eq!(matches!(partial.as_ref(), Formula::Equality { .. }), equal);
+                }
+                _ => panic!("a partially instantiated comparison must retain its scopes"),
+            }
+        }
+        // Equal variable indices in different scopes are not equal objects.
+        let scoped = Rc::new(Formula::Equality {
+            left: x,
+            left_id: Some(3),
+            right: x,
+            right_id: Some(8),
+        });
+        assert!(matches!(
+            instantiate_ground_formula(&scoped, &[]).as_ref(),
+            Formula::Equality { .. }
+        ));
+    }
+
+    #[test]
+    fn grounded_comparisons_simplify_compounds_without_erasing_quantifiers() {
+        let x = Term::Variable(Variable(0));
+        let y = Term::Variable(Variable(1));
+        let body = Formula::and(
+            Formula::equality(x, Term::Object(Object(0))),
+            Formula::inequality(x, y),
+        );
+        let quantified = Rc::new(Formula::Forall {
+            params: vec![Variable(1)],
+            body,
+        });
+        let instantiated = instantiate_ground_formula(&quantified, &[Some(Object(0)), None]);
+        let Formula::Forall { params, body } = instantiated.as_ref() else {
+            panic!("lost quantifier")
+        };
+        assert_eq!(params, &[Variable(1)]);
+        assert!(matches!(
+            body.as_ref(),
+            Formula::Inequality {
+                right: Term::Variable(Variable(1)),
+                ..
+            }
+        ));
+        let disjunction = Formula::or(Formula::equality(x, y), Formula::inequality(x, y));
+        assert!(
+            instantiate_ground_formula(&disjunction, &[Some(Object(0)), Some(Object(1))])
+                .tautology()
+        );
     }
 }

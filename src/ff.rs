@@ -11,8 +11,7 @@
 //! supporter before calling this module (VHPOP's suggested combination).
 //! This is neither FF's state-space search nor a causal-link compilation.
 
-use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::cell::{Cell, RefCell};
 
 use crate::fdr::{Fact, Task};
 use crate::memory::{SearchStop, StopReason};
@@ -37,11 +36,27 @@ pub(crate) fn validate(task: &Task, cost: ActionCost) -> Result<(), String> {
 
 pub(crate) struct Graph {
     offsets: Vec<usize>,
-    levels: Vec<usize>,
-    best: Vec<Option<usize>>,
+    ranks: Vec<usize>,
+    supports: Vec<Support>,
     preconditions: Vec<Vec<usize>>,
     effects: Vec<Vec<usize>>,
     single_costs: Vec<Cell<Option<f32>>>,
+    extraction: RefCell<Extraction>,
+}
+
+const INITIAL: usize = usize::MAX - 1;
+const UNREACHABLE: usize = usize::MAX;
+
+struct Support {
+    layer: usize,
+    operator: usize,
+}
+
+#[derive(Default)]
+struct Extraction {
+    pending: Vec<u64>,
+    marked_at: Vec<usize>,
+    selected: Vec<(usize, usize)>,
 }
 
 impl Graph {
@@ -135,13 +150,54 @@ impl Graph {
                 }
             }
         }
+        // The worklist order is fixed: descending first layer, then ascending
+        // fact id. Encode that order once, including operator requirements and
+        // effects, so extraction needs only a bit per pending fact. Initial and
+        // unreachable facts need no support record or layer marker.
+        let mut ordered: Vec<_> = (0..nf)
+            .filter(|&f| levels[f] != 0 && levels[f] != usize::MAX)
+            .collect();
+        ordered.sort_unstable_by_key(|&f| (std::cmp::Reverse(levels[f]), f));
+        check()?;
+        let mut ranks = vec![UNREACHABLE; nf];
+        for (f, &level) in levels.iter().enumerate() {
+            if level == 0 {
+                ranks[f] = INITIAL;
+            }
+        }
+        let supports = ordered
+            .iter()
+            .enumerate()
+            .map(|(rank, &fact)| {
+                ranks[fact] = rank;
+                Support {
+                    layer: levels[fact],
+                    operator: best[fact].expect("reachable noninitial fact has an achiever"),
+                }
+            })
+            .collect();
+        let encode = |lists: Vec<Vec<usize>>| {
+            lists
+                .into_iter()
+                .map(|facts| {
+                    facts
+                        .into_iter()
+                        .map(|f| ranks[f])
+                        .filter(|&rank| rank < INITIAL)
+                        .collect()
+                })
+                .collect()
+        };
+        let preconditions = encode(preconditions);
+        let effects = encode(effects);
         Ok(Self {
             single_costs: vec![Cell::new(None); nf],
             offsets,
-            levels,
-            best,
+            ranks,
+            supports,
             preconditions,
             effects,
+            extraction: RefCell::new(Extraction::default()),
         })
     }
 
@@ -154,8 +210,8 @@ impl Graph {
             return cost;
         }
         let cost = self
-            .extract([fact])
-            .map_or(f32::INFINITY, |p| p.len() as f32);
+            .count([fact])
+            .map_or(f32::INFINITY, |count| count as f32);
         cache.set(Some(cost));
         cost
     }
@@ -163,15 +219,56 @@ impl Graph {
     /// Returns the relaxed actions in execution order. The graph is cached;
     /// only extraction depends on the current partial plan's open conditions.
     pub(crate) fn extract(&self, goals: impl IntoIterator<Item = Fact>) -> Option<Vec<usize>> {
-        // Highest layer first; ascending fact id breaks ties deterministically.
-        let mut pending = BTreeSet::new();
+        let mut extraction = self.extraction.borrow_mut();
+        self.extract_into::<true>(goals, &mut extraction)?;
+        let selected = &extraction.selected;
+        // Layers were visited in descending order. Reverse their groups while
+        // preserving selection order within each layer, without a stable sort.
+        let mut result = Vec::with_capacity(selected.len());
+        let mut end = selected.len();
+        while end > 0 {
+            let layer = selected[end - 1].0;
+            let mut start = end - 1;
+            while start > 0 && selected[start - 1].0 == layer {
+                start -= 1;
+            }
+            result.extend(selected[start..end].iter().map(|&(_, op)| op));
+            end = start;
+        }
+        Some(result)
+    }
+
+    /// Ranking needs only the number of selected actions. Keep the same
+    /// support choices and stamps without storing or ordering those actions.
+    pub(crate) fn count(&self, goals: impl IntoIterator<Item = Fact>) -> Option<usize> {
+        self.extract_into::<false>(goals, &mut self.extraction.borrow_mut())
+    }
+
+    fn extract_into<const ACTIONS: bool>(
+        &self,
+        goals: impl IntoIterator<Item = Fact>,
+        extraction: &mut Extraction,
+    ) -> Option<usize> {
+        let Extraction {
+            pending,
+            marked_at,
+            selected,
+        } = extraction;
+        pending.resize(self.supports.len().div_ceil(64), 0);
+        pending.fill(0);
+        selected.clear();
+        let mut cursor = pending.len();
+        let mut end = 0;
         for fact in goals {
             let f = self.offsets[fact.variable] + fact.value;
-            match self.levels[f] {
-                usize::MAX => return None,
-                0 => {}
-                level => {
-                    pending.insert((std::cmp::Reverse(level), f));
+            match self.ranks[f] {
+                UNREACHABLE => return None,
+                INITIAL => {}
+                rank => {
+                    let word = rank / 64;
+                    pending[word] |= 1 << (rank % 64);
+                    cursor = cursor.min(word);
+                    end = end.max(word + 1);
                 }
             }
         }
@@ -179,26 +276,43 @@ impl Graph {
         // effect as true at the next lower layer can erase prerequisites of
         // an earlier selected action and create cyclic "support". A stamp
         // only permits reuse from actions already selected at this layer.
-        let mut marked_at = vec![usize::MAX; self.levels.len()];
-        let mut selected = Vec::new();
-        while let Some((std::cmp::Reverse(layer), fact)) = pending.pop_first() {
+        marked_at.resize(self.supports.len(), usize::MAX);
+        marked_at.fill(usize::MAX);
+        let mut count = 0;
+        while cursor < end {
+            let word = pending[cursor];
+            if word == 0 {
+                cursor += 1;
+                continue;
+            }
+            let fact = cursor * 64 + word.trailing_zeros() as usize;
+            pending[cursor] = word & (word - 1);
+            let Support {
+                layer,
+                operator: op,
+            } = self.supports[fact];
             if marked_at[fact] == layer {
                 continue;
             }
-            let op = self.best[fact]?;
-            selected.push((layer, op));
+            count += 1;
+            if ACTIONS {
+                selected.push((layer, op));
+            }
             for &pre in &self.preconditions[op] {
-                if self.levels[pre] > 0 && marked_at[pre] != layer {
-                    pending.insert((std::cmp::Reverse(self.levels[pre]), pre));
+                // A best achiever's requirements have strictly lower levels,
+                // hence larger ranks. The cursor never needs to move back.
+                debug_assert!(pre > fact);
+                if marked_at[pre] != layer {
+                    let word = pre / 64;
+                    pending[word] |= 1 << (pre % 64);
+                    end = end.max(word + 1);
                 }
             }
             for &effect in &self.effects[op] {
                 marked_at[effect] = layer;
             }
         }
-        // Stable sort preserves selection order for actions at the same layer.
-        selected.sort_by_key(|&(layer, _)| layer);
-        Some(selected.into_iter().map(|(_, op)| op).collect())
+        Some(count)
     }
 }
 
@@ -206,6 +320,7 @@ impl Graph {
 mod tests {
     use super::*;
     use crate::fdr::{Effect, Operator, Variable};
+    use std::collections::BTreeSet;
 
     fn task(n: usize, actions: &[(Vec<usize>, Vec<usize>)]) -> Task {
         Task {
@@ -245,6 +360,14 @@ mod tests {
         let result = graph
             .extract(goals.iter().map(|&v| Fact::new(v, 1)))
             .unwrap();
+        assert_eq!(
+            graph.count(goals.iter().map(|&v| Fact::new(v, 1))),
+            Some(result.len())
+        );
+        assert_eq!(
+            Some(result.clone()),
+            reference_extract(&graph, t, goals.iter().map(|&v| Fact::new(v, 1)))
+        );
         let mut reached: BTreeSet<_> = t
             .initial
             .iter()
@@ -265,6 +388,125 @@ mod tests {
         }
         assert!(goals.iter().all(|&v| reached.contains(&Fact::new(v, 1))));
         result
+    }
+
+    // Keep the old ordered-set extraction as an oracle. It works in original
+    // fact IDs and reads requirements/effects from the task, independently of
+    // the compiled ranks and the reusable extraction buffers.
+    fn reference_extract(
+        graph: &Graph,
+        task: &Task,
+        goals: impl IntoIterator<Item = Fact>,
+    ) -> Option<Vec<usize>> {
+        let encode = |fact: Fact| graph.offsets[fact.variable] + fact.value;
+        let level = |fact: usize| match graph.ranks[fact] {
+            INITIAL => 0,
+            UNREACHABLE => usize::MAX,
+            rank => graph.supports[rank].layer,
+        };
+        let mut pending = BTreeSet::new();
+        for fact in goals {
+            let fact = encode(fact);
+            match level(fact) {
+                usize::MAX => return None,
+                0 => {}
+                layer => {
+                    pending.insert((std::cmp::Reverse(layer), fact));
+                }
+            }
+        }
+        let mut marked_at = vec![usize::MAX; graph.ranks.len()];
+        let mut selected = Vec::new();
+        while let Some((std::cmp::Reverse(layer), fact)) = pending.pop_first() {
+            if marked_at[fact] == layer {
+                continue;
+            }
+            let op = graph.supports[graph.ranks[fact]].operator;
+            selected.push((layer, op));
+            for pre in task.operators[op].preconditions() {
+                let pre = encode(pre);
+                if level(pre) > 0 && marked_at[pre] != layer {
+                    pending.insert((std::cmp::Reverse(level(pre)), pre));
+                }
+            }
+            for effect in &task.operators[op].effects {
+                marked_at[encode(effect.assignment())] = layer;
+            }
+        }
+        selected.sort_by_key(|&(layer, _)| layer);
+        Some(selected.into_iter().map(|(_, op)| op).collect())
+    }
+
+    #[test]
+    fn worklist_preserves_fact_ties_word_boundaries_and_resets_after_failed_queries() {
+        let mut actions = vec![(vec![], vec![0])];
+        for fact in 1..193 {
+            actions.push((vec![(fact - 1) / 3], vec![fact]));
+        }
+        // Shared effects spanning both ranks and layers exercise exact stamps.
+        actions.extend([(vec![0], vec![1, 2, 3]), (vec![1], vec![4, 5, 100])]);
+        let t = task(194, &actions);
+        let graph = Graph::build(&t, &Parameters::default()).unwrap();
+        let mut seed = 0x5eed_u64;
+        for _ in 0..128 {
+            let mut goals = Vec::new();
+            for fact in 0..194 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                if seed >> 60 == 0 {
+                    goals.extend([Fact::new(fact, 1); 2]);
+                }
+            }
+            for query in [
+                goals,
+                vec![Fact::new(192, 1), Fact::new(193, 1)],
+                vec![],
+                vec![Fact::new(0, 0)],
+                vec![Fact::new(192, 1)],
+            ] {
+                let expected = reference_extract(&graph, &t, query.iter().copied());
+                assert_eq!(
+                    graph.count(query.iter().copied()),
+                    expected.as_ref().map(Vec::len)
+                );
+                assert_eq!(graph.extract(query.iter().copied()), expected);
+                assert_eq!(
+                    graph.count(query.iter().copied()),
+                    expected.as_ref().map(Vec::len)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn count_only_reuses_scratch_without_materializing_actions() {
+        use crate::alloc_test::allocations_during;
+        use std::hint::black_box;
+
+        let actions: Vec<_> = (0..130)
+            .map(|fact| {
+                (
+                    (fact > 0).then(|| fact - 1).into_iter().collect(),
+                    vec![fact],
+                )
+            })
+            .collect();
+        let t = task(131, &actions);
+        let graph = Graph::build(&t, &Parameters::default()).unwrap();
+        let goal = Fact::new(129, 1);
+        assert_eq!(graph.count([goal, goal]), Some(130));
+        assert_eq!(graph.extraction.borrow().selected.capacity(), 0);
+        let (count, allocations) = allocations_during(|| black_box(graph.count([goal])));
+        assert_eq!(count, Some(130));
+        assert_eq!(allocations, 0);
+        assert_eq!(graph.count([goal, Fact::new(130, 1)]), None);
+        assert_eq!(graph.count([]), Some(0));
+        assert_eq!(graph.count([Fact::new(0, 0)]), Some(0));
+        assert_eq!(graph.extraction.borrow().selected.capacity(), 0);
+        assert_eq!(graph.extract([goal]), Some((0..130).collect()));
+        let (count, allocations) = allocations_during(|| black_box(graph.count([goal])));
+        assert_eq!(count, Some(130));
+        assert_eq!(allocations, 0);
+        assert!(graph.extraction.borrow().selected.is_empty());
     }
 
     #[test]
@@ -352,6 +594,7 @@ mod tests {
             } else {
                 let graph = Graph::build(&t, &Parameters::default()).unwrap();
                 assert_eq!(graph.extract(goals.iter().map(|&g| Fact::new(g, 1))), None);
+                assert_eq!(graph.count(goals.iter().map(|&g| Fact::new(g, 1))), None);
             }
         }
     }
@@ -368,7 +611,7 @@ mod tests {
             ],
         );
         let graph = Graph::build(&t, &Parameters::default()).unwrap();
-        assert_eq!(graph.levels[graph.offsets[2] + 1], 2);
+        assert_eq!(graph.supports[graph.ranks[graph.offsets[2] + 1]].layer, 2);
         assert_eq!(extract_and_check(&t, &[2]), vec![0, 3]);
     }
 

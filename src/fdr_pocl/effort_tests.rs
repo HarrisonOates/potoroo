@@ -112,8 +112,8 @@ fn native_reused_support_still_costs_one_link_and_keeps_preconditions() {
             condition,
         });
     }
-    let reused = planner.relaxed_values(&plan, true);
-    assert_eq!((reused.cost[2][1], reused.work[2][1]), (0.0, 1));
+    let reused = planner.relaxed_values(&plan, true).get(Fact::new(2, 1));
+    assert_eq!((reused.cost, reused.work), (0.0, 1));
     assert_eq!(planner.open_estimate(&plan, true).work, 4);
 }
 

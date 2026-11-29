@@ -6,7 +6,7 @@
 //! facts and goals so one preprocessed operator graph can serve every POCL node.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 
 use thiserror::Error;
 
@@ -969,6 +969,56 @@ pub(crate) struct FdrLmCut {
     /// Fast Downward's LM-cut tie-breaking (`POTOROO_LMCUT_FD=1`, off by
     /// default; tasks without axioms).
     fd: Option<crate::lmcut_fd::FdLmCut>,
+    evaluations: std::cell::RefCell<EvaluationCache>,
+}
+
+/// Nearby plans often ask the same question despite different causal links
+/// or orderings. Keep exact ordered inputs, including repeated operators and
+/// goals: tie-breaking and token demands must not be canonicalized away.
+/// The keys retain no plans and their total length is bounded independently
+/// of the search queue: at most 64 entries and 8192 machine words. The
+/// reusable probe has the same length bound.
+#[derive(Default)]
+struct EvaluationCache {
+    entries: VecDeque<(Box<[usize]>, Option<u32>)>,
+    elements: usize,
+    probe: Vec<usize>,
+}
+
+impl EvaluationCache {
+    const MAX_ENTRIES: usize = 64;
+    const MAX_ELEMENTS: usize = 8192;
+
+    fn push(&mut self, value: usize) -> bool {
+        if self.probe.len() == Self::MAX_ELEMENTS {
+            return false;
+        }
+        self.probe.push(value);
+        true
+    }
+
+    fn get(&mut self) -> Option<Option<u32>> {
+        let index = self
+            .entries
+            .iter()
+            .position(|(key, _)| key.as_ref() == self.probe)?;
+        let entry = self.entries.remove(index).unwrap();
+        let value = entry.1;
+        self.entries.push_front(entry);
+        Some(value)
+    }
+
+    fn insert(&mut self, value: Option<u32>) {
+        while self.entries.len() == Self::MAX_ENTRIES
+            || self.elements + self.probe.len() > Self::MAX_ELEMENTS
+        {
+            let (key, _) = self.entries.pop_back().unwrap();
+            self.elements -= key.len();
+        }
+        let key = self.probe.clone().into_boxed_slice();
+        self.elements += key.len();
+        self.entries.push_front((key, value));
+    }
 }
 
 struct Scratch {
@@ -1146,6 +1196,7 @@ impl FdrLmCut {
             slack,
             costs: costs[..num_operators].to_vec(),
             fd,
+            evaluations: std::cell::RefCell::new(EvaluationCache::default()),
         };
         // Diagnostic (`POTOROO_ROOT_H=1`): the value at the root plan, whose
         // open conditions are the task's goals.
@@ -1175,9 +1226,29 @@ impl FdrLmCut {
     pub(crate) fn evaluate_plan(
         &self,
         committed: impl IntoIterator<Item = usize, IntoIter: Clone>,
-        goals: impl IntoIterator<Item = Fact>,
+        goals: impl IntoIterator<Item = Fact, IntoIter: Clone>,
     ) -> Option<u32> {
-        self.evaluate_plan_with(committed, goals, self.tokens)
+        let committed = committed.into_iter();
+        let goals = goals.into_iter();
+        let mut cache = self.evaluations.borrow_mut();
+        cache.probe.clear();
+        // Operator IDs cannot equal this separator; every ID belongs to the
+        // task's operator array. Goal IDs are already encoded finite-domain facts.
+        let key = committed
+            .clone()
+            .chain([usize::MAX])
+            .chain(goals.clone().map(|fact| self.encode(fact)));
+        for item in key {
+            if !cache.push(item) {
+                return self.evaluate_plan_with(committed, goals, self.tokens);
+            }
+        }
+        if let Some(value) = cache.get() {
+            return value;
+        }
+        let value = self.evaluate_plan_with(committed, goals, self.tokens);
+        cache.insert(value);
+        value
     }
 
     /// [`Self::evaluate_plan`] with the token landmarks switched on or off.
@@ -1481,5 +1552,106 @@ mod tests {
             lmcut.evaluate_plan([0, 0, 1], [on, on, on, Fact::new(0, 0)]),
             Some(1)
         );
+    }
+    #[test]
+    fn cached_plan_values_match_uncached_with_tokens_free_effects_and_dead_ends() {
+        let mut task = switch_task(
+            &["off", "on", "other", "unreachable"],
+            1,
+            Some(1),
+            &[(1, 0), (0, 1), (1, 2), (2, 0)],
+        );
+        task.operators[2].cost = 3;
+        task.operators[3].cost = 0;
+        for tokens in [false, true] {
+            for free_effects in [false, true] {
+                let mut lmcut = FdrLmCut::new(&task, ActionCost::Task).unwrap();
+                lmcut.tokens = tokens;
+                lmcut.free_effects = free_effects;
+                // Retain order and multiplicity in both halves of the key.
+                let committed = [
+                    vec![],
+                    vec![0],
+                    vec![0, 0],
+                    vec![0, 1],
+                    vec![1, 0],
+                    vec![2, 3],
+                ];
+                let goals = [
+                    vec![],
+                    vec![0],
+                    vec![1],
+                    vec![3],
+                    vec![0, 1],
+                    vec![1, 0],
+                    vec![1, 1],
+                ];
+                for steps in &committed {
+                    for values in &goals {
+                        let goals: Vec<_> = values.iter().map(|&v| Fact::new(0, v)).collect();
+                        let expected = lmcut.evaluate_plan_with(
+                            steps.iter().copied(),
+                            goals.iter().copied(),
+                            tokens,
+                        );
+                        assert_eq!(
+                            lmcut.evaluate_plan(steps.iter().copied(), goals.iter().copied()),
+                            expected
+                        );
+                        let (actual, allocations) = crate::alloc_test::allocations_during(|| {
+                            lmcut.evaluate_plan(steps.iter().copied(), goals.iter().copied())
+                        });
+                        assert_eq!(actual, expected);
+                        assert_eq!(allocations, 0, "a repeated query should not allocate");
+                    }
+                }
+                assert_eq!(
+                    lmcut.evaluations.borrow().entries.len(),
+                    committed.len() * goals.len()
+                );
+                assert_eq!(lmcut.evaluate_plan([], [Fact::new(0, 3)]), None);
+            }
+        }
+    }
+
+    #[test]
+    fn evaluation_cache_bounds_retained_keys_and_preserves_recent_dead_ends() {
+        let mut cache = EvaluationCache::default();
+        cache.probe.push(0);
+        cache.insert(None);
+        for key in 1..=EvaluationCache::MAX_ENTRIES * 2 {
+            cache.probe.clear();
+            cache.probe.push(0);
+            assert_eq!(cache.get(), Some(None));
+            cache.probe[0] = key;
+            assert_eq!(cache.get(), None);
+            cache.insert(Some(key as u32));
+            assert!(cache.entries.len() <= EvaluationCache::MAX_ENTRIES);
+        }
+        cache.probe[0] = 1;
+        assert_eq!(cache.get(), None, "old entries are evicted");
+        cache.probe.clear();
+        for value in 0..EvaluationCache::MAX_ELEMENTS {
+            assert!(cache.push(value));
+        }
+        assert!(!cache.push(0));
+        cache.insert(Some(7));
+        assert_eq!(cache.get(), Some(Some(7)));
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.elements, EvaluationCache::MAX_ELEMENTS);
+        assert!(cache.probe.capacity() <= EvaluationCache::MAX_ELEMENTS);
+    }
+
+    #[test]
+    fn oversized_plan_queries_bypass_the_cache_without_losing_existing_entries() {
+        let task = switch_task(&["off", "on"], 0, Some(1), &[(0, 1)]);
+        let lmcut = FdrLmCut::new(&task, ActionCost::Task).unwrap();
+        let on = Fact::new(0, 1);
+        assert_eq!(lmcut.evaluate_plan([], [on]), Some(1));
+        let many = std::iter::repeat_n(on, EvaluationCache::MAX_ELEMENTS);
+        assert_eq!(lmcut.evaluate_plan([], many), Some(1));
+        assert_eq!(lmcut.evaluations.borrow().entries.len(), 1);
+        assert!(lmcut.evaluations.borrow().probe.capacity() <= EvaluationCache::MAX_ELEMENTS);
+        assert_eq!(lmcut.evaluate_plan([], [on]), Some(1));
     }
 }

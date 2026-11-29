@@ -7,15 +7,18 @@ use std::collections::{BinaryHeap, HashMap};
 use std::time::{Duration, Instant};
 
 use crate::fasthash::FastMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use crate::action::ActionSchema;
 use crate::bindings::{Binding, Bindings, StepVarTypes, TypeContext};
 use crate::chain;
 use crate::domain::Domain;
 use crate::effect::Effect;
-use crate::formula::{Atom, Formula, Literal};
-use crate::instantiate::{instantiate_effect, instantiate_formula, precondition_consistent};
+use crate::formula::{Atom, Formula, Literal, LiteralRef};
+use crate::instantiate::{
+    instantiate_effect, instantiate_formula, instantiate_ground_effect, instantiate_ground_formula,
+    precondition_consistent,
+};
 use crate::params::{Parameters, SearchAlgorithm};
 use crate::plan::{Plan, StepAction, GOAL_ID, INIT_ID};
 use crate::problem::Metric;
@@ -31,6 +34,134 @@ use crate::types::{Type, OBJECT};
 /// index of the achieving effect. Keyed by predicate id for the lifted indexes
 /// and by ground atom for the exact ones.
 type AchieverIndex<K> = FastMap<K, Vec<(Rc<StepAction>, usize)>>;
+
+/// Real step IDs are dense and repeatedly read for binding type checks. Keep
+/// them in a direct table; synthetic and unusually large IDs retain full-width
+/// keys in the sparse fallback.
+#[derive(Default)]
+struct StepActions {
+    dense: Vec<Option<Rc<StepAction>>>,
+    sparse: FastMap<usize, Rc<StepAction>>,
+}
+
+#[derive(Default)]
+struct RegisteredPlan {
+    steps: Weak<chain::Chain<crate::plan::Step>>,
+    num_steps: usize,
+    dirty: bool,
+}
+
+impl StepActions {
+    fn get(&self, id: &usize) -> Option<&Rc<StepAction>> {
+        if *id < 65536 {
+            self.dense.get(*id).and_then(Option::as_ref)
+        } else {
+            self.sparse.get(id)
+        }
+    }
+
+    fn insert(&mut self, id: usize, action: Rc<StepAction>) {
+        if id < 65536 {
+            if id >= self.dense.len() {
+                self.dense.resize_with(id + 1, || None);
+            }
+            self.dense[id] = Some(action);
+        } else {
+            self.sparse.insert(id, action);
+        }
+    }
+}
+
+/// A reusable step and its effects within one lifted predicate bucket.
+/// Stores the action, not the persistent step node: cached candidates cannot
+/// retain a discarded plan's history.
+pub(crate) struct ReuseCandidate {
+    pub(crate) step: crate::plan::Step,
+    pub(crate) effects: std::ops::Range<usize>,
+}
+
+#[derive(Default)]
+struct ReuseCandidates {
+    steps: Weak<chain::Chain<crate::plan::Step>>,
+    buckets: FastMap<(u32, bool), Rc<[ReuseCandidate]>>,
+    entries: usize,
+}
+
+/// Ground instances often repeat the same fact across many preconditions and
+/// effect guards. Share those literal formulas while the actions are still
+/// private to construction; occurrence IDs distinguish their later goals.
+fn share_ground_literals(
+    formula: &mut Rc<Formula>,
+    literals: &mut FastMap<(bool, Atom), Rc<Formula>>,
+) {
+    match formula.as_ref() {
+        Formula::Atom(atom) | Formula::Negation(atom) if atom.ground() => {
+            let key = (
+                matches!(formula.as_ref(), Formula::Negation(_)),
+                atom.clone(),
+            );
+            if let Some(shared) = literals.get(&key) {
+                *formula = shared.clone();
+            } else {
+                literals.insert(key, formula.clone());
+            }
+        }
+        Formula::Conjunction(_) | Formula::Disjunction(_) => {
+            let (Formula::Conjunction(parts) | Formula::Disjunction(parts)) = Rc::make_mut(formula)
+            else {
+                unreachable!()
+            };
+            for part in parts {
+                share_ground_literals(part, literals);
+            }
+        }
+        Formula::Exists { .. } | Formula::Forall { .. } => {
+            let (Formula::Exists { body, .. } | Formula::Forall { body, .. }) =
+                Rc::make_mut(formula)
+            else {
+                unreachable!()
+            };
+            share_ground_literals(body, literals);
+        }
+        _ => {}
+    }
+}
+
+/// Share immutable ground data as each action is constructed, so the peak
+/// live set never contains every duplicate literal and unconditional effect.
+/// The tables are dropped before search; actions retain only their own data.
+#[derive(Default)]
+struct GroundActionSharing {
+    literals: FastMap<(bool, Atom), Rc<Formula>>,
+    effects: FastMap<(Literal, crate::effect::EffectTime), Rc<Effect>>,
+}
+
+impl GroundActionSharing {
+    fn share(&mut self, action: &mut StepAction) {
+        share_ground_literals(&mut action.precondition, &mut self.literals);
+        for effect in &mut action.effects {
+            if let Some(effect) = Rc::get_mut(effect) {
+                share_ground_literals(&mut effect.condition, &mut self.literals);
+                share_ground_literals(&mut effect.link_condition, &mut self.literals);
+            }
+            // Variables, conditional guards and strengthening constraints
+            // belong to the originating action's scope. Only share effects
+            // that are completely independent of that scope.
+            if effect.parameters.is_empty()
+                && effect.literal.atom().ground()
+                && effect.condition.tautology()
+                && effect.link_condition.tautology()
+            {
+                let key = (effect.literal.clone(), effect.when);
+                if let Some(shared) = self.effects.get(&key) {
+                    *effect = shared.clone();
+                } else {
+                    self.effects.insert(key, effect.clone());
+                }
+            }
+        }
+    }
+}
 
 pub struct SearchContext<'a> {
     pub domain: &'a Domain,
@@ -51,11 +182,21 @@ pub struct SearchContext<'a> {
     achieves_atom: Option<AchieverIndex<Atom>>,
     /// Exact achiever index for negative literals; see `achieves_atom`.
     achieves_neg_atom: Option<AchieverIndex<Atom>>,
+    /// Ranges within the lifted predicate buckets, keyed by action identity.
+    /// Reuse probes need only this action's effects, not every schema and init
+    /// fact with the same predicate. Entries refer to the existing buckets.
+    achiever_ranges: FastMap<(usize, u32, bool), std::ops::Range<usize>>,
     /// Step-id -> action variable-type registry; populated as steps are created.
-    step_var_types: RefCell<FastMap<usize, Rc<StepAction>>>,
+    step_var_types: RefCell<StepActions>,
+    registered_plan: RefCell<RegisteredPlan>,
+    reuse_candidates: RefCell<ReuseCandidates>,
+    next_open_occurrence: Cell<usize>,
     /// The relaxed planning graph, built lazily on first use when the configured
     /// heuristic needs it.
     planning_graph: RefCell<Option<Rc<crate::planning_graph::PlanningGraph>>>,
+    /// A small weak cache lets links to the same schema/goal formula share one
+    /// literal. Weak keys prevent address reuse; neither side retains plans.
+    link_literals: RefCell<Vec<(Weak<Formula>, Weak<Literal>)>>,
     /// Types of fresh variables allocated per step for universally-quantified
     /// effect instances (the renamed forall parameters in `make_link`/`separate`).
     /// Keyed by step id; each fresh variable has index `fresh_var_base + position`.
@@ -133,6 +274,28 @@ impl<'a> StepVarTypes for SearchContext<'a> {
 }
 
 impl<'a> SearchContext<'a> {
+    pub(crate) fn link_literal(&self, condition: &Rc<Formula>) -> Rc<Literal> {
+        let pointer = Rc::as_ptr(condition);
+        let slot = ((pointer as usize >> 4) as u64).wrapping_mul(0x517cc1b727220a95) >> 56;
+        let mut cache = self.link_literals.borrow_mut();
+        if cache.is_empty() {
+            cache.resize_with(256, || (Weak::new(), Weak::new()));
+        }
+        let entry = &mut cache[slot as usize];
+        if entry.0.as_ptr() == pointer {
+            if let Some(literal) = entry.1.upgrade() {
+                return literal;
+            }
+        }
+        let literal = Rc::new(match condition.as_ref() {
+            Formula::Atom(atom) => Literal::Atom(atom.clone()),
+            Formula::Negation(atom) => Literal::Negation(atom.clone()),
+            _ => panic!("a causal link requires a literal condition"),
+        });
+        *entry = (Rc::downgrade(condition), Rc::downgrade(&literal));
+        literal
+    }
+
     pub fn new(domain: &'a Domain, problem: &'a Problem, params: &'a Parameters) -> Self {
         // Goal action.
         let goal_action = Rc::new(StepAction {
@@ -170,8 +333,13 @@ impl<'a> SearchContext<'a> {
             achieves_neg_pred: FastMap::default(),
             achieves_atom: None,
             achieves_neg_atom: None,
-            step_var_types: RefCell::new(FastMap::default()),
+            achiever_ranges: FastMap::default(),
+            step_var_types: RefCell::new(StepActions::default()),
+            registered_plan: RefCell::new(RegisteredPlan::default()),
+            reuse_candidates: RefCell::new(ReuseCandidates::default()),
+            next_open_occurrence: Cell::new(1),
             planning_graph: RefCell::new(None),
+            link_literals: RefCell::new(Vec::new()),
             fresh_vars: RefCell::new(FastMap::default()),
             fresh_var_base: domain
                 .actions
@@ -254,6 +422,21 @@ impl<'a> SearchContext<'a> {
                 .push((self.init_action.clone(), idx));
         }
         self.build_atom_achievers();
+        if self.achieves_atom.is_none() {
+            for (negative, map) in [
+                (false, &self.achieves_pred),
+                (true, &self.achieves_neg_pred),
+            ] {
+                for (&predicate, entries) in map {
+                    for (i, (action, _)) in entries.iter().enumerate() {
+                        self.achiever_ranges
+                            .entry((Rc::as_ptr(action) as usize, predicate, negative))
+                            .and_modify(|range| range.end = i + 1)
+                            .or_insert(i..i + 1);
+                    }
+                }
+            }
+        }
     }
 
     /// Builds the exact, atom-keyed achiever index from the predicate-keyed
@@ -297,6 +480,7 @@ impl<'a> SearchContext<'a> {
     /// compilation grounder (`crate::compile::ground_task`).
     pub(crate) fn ground_actions(&self) -> Vec<Rc<StepAction>> {
         let mut out = Vec::new();
+        let mut sharing = GroundActionSharing::default();
         for schema in &self.domain.actions {
             let domains: Vec<Vec<Object>> = schema
                 .parameters
@@ -307,7 +491,7 @@ impl<'a> SearchContext<'a> {
                 })
                 .collect();
             let mut tuple: Vec<Object> = Vec::with_capacity(schema.parameters.len());
-            self.instantiate(schema, &domains, 0, &mut tuple, &mut out);
+            self.instantiate(schema, &domains, 0, &mut tuple, &mut out, &mut sharing);
         }
         out.retain(|a| self.statically_applicable(&a.precondition));
         out
@@ -334,16 +518,20 @@ impl<'a> SearchContext<'a> {
         depth: usize,
         tuple: &mut Vec<Object>,
         out: &mut Vec<Rc<StepAction>>,
+        sharing: &mut GroundActionSharing,
     ) {
         if depth == schema.parameters.len() {
-            if let Some(a) = self.instantiate_tuple(schema, tuple) {
+            if let Some(mut a) = self.instantiate_tuple(schema, tuple) {
+                if self.params.ground_actions {
+                    sharing.share(Rc::get_mut(&mut a).unwrap());
+                }
                 out.push(a);
             }
             return;
         }
         for &obj in &domains[depth] {
             tuple.push(obj);
-            self.instantiate(schema, domains, depth + 1, tuple, out);
+            self.instantiate(schema, domains, depth + 1, tuple, out, sharing);
             tuple.pop();
         }
     }
@@ -362,11 +550,21 @@ impl<'a> SearchContext<'a> {
         if !precondition_consistent(&schema.precondition, &subst) {
             return None;
         }
-        let precondition = instantiate_formula(&schema.precondition, &subst);
+        let precondition = if self.params.ground_actions {
+            instantiate_ground_formula(&schema.precondition, &subst)
+        } else {
+            instantiate_formula(&schema.precondition, &subst)
+        };
         let effects: Vec<Rc<Effect>> = schema
             .effects
             .iter()
-            .map(|e| Rc::new(instantiate_effect(e, &subst)))
+            .map(|e| {
+                Rc::new(if self.params.ground_actions {
+                    instantiate_ground_effect(e, &subst)
+                } else {
+                    instantiate_effect(e, &subst)
+                })
+            })
             .collect();
         Some(Rc::new(StepAction {
             name: schema.name.clone(),
@@ -431,6 +629,7 @@ impl<'a> SearchContext<'a> {
 
         // Parse operator names (the line following each `begin_operator`).
         let mut out = Vec::new();
+        let mut sharing = GroundActionSharing::default();
         let mut lines = sas.lines();
         while let Some(line) = lines.next() {
             if line.trim() != "begin_operator" {
@@ -447,7 +646,10 @@ impl<'a> SearchContext<'a> {
             if args.len() != schema.parameters.len() {
                 continue;
             }
-            if let Some(a) = self.instantiate_tuple(schema, &args) {
+            if let Some(mut a) = self.instantiate_tuple(schema, &args) {
+                if self.params.ground_actions {
+                    sharing.share(Rc::get_mut(&mut a).unwrap());
+                }
                 out.push(a);
             }
         }
@@ -603,6 +805,13 @@ impl<'a> SearchContext<'a> {
     }
 
     pub fn literal_achievers(&self, literal: &Literal) -> Option<&[(Rc<StepAction>, usize)]> {
+        self.literal_achievers_ref(literal.into())
+    }
+
+    pub(crate) fn literal_achievers_ref(
+        &self,
+        literal: LiteralRef<'_>,
+    ) -> Option<&[(Rc<StepAction>, usize)]> {
         let atom = literal.atom();
         // A ground condition against a ground task: answer exactly. The
         // achievers dropped here are precisely those `new_link` would have
@@ -663,16 +872,117 @@ impl<'a> SearchContext<'a> {
         self.step_var_types.borrow().get(&step_id).cloned()
     }
 
+    /// Reuse probes share one literal bucket and usually revisit a handful of
+    /// schemas across many committed steps. Resolve the bucket once and keep
+    /// four action ranges inline for this pass only. Larger schema sets fall
+    /// back to the range index without allocating or retaining plan state.
+    /// Ground tasks still use their exact atom bucket, in its original order.
+    pub(crate) fn reuse_achievers<'s>(
+        &'s self,
+        literal: LiteralRef<'_>,
+    ) -> impl FnMut(&Rc<StepAction>) -> &'s [(Rc<StepAction>, usize)] + 's {
+        let all = self.literal_achievers_ref(literal).unwrap_or(&[]);
+        let predicate = literal.atom().predicate.0;
+        let negative = literal.negative();
+        let mut cached = [(std::ptr::null::<StepAction>(), &[][..]); 4];
+        let mut used = 0;
+        move |action| {
+            if self.achieves_atom.is_some() {
+                return all;
+            }
+            let pointer = Rc::as_ptr(action);
+            if let Some((_, entries)) = cached[..used].iter().find(|(p, _)| *p == pointer) {
+                return *entries;
+            }
+            let entries = self
+                .achiever_ranges
+                .get(&(pointer as usize, predicate, negative))
+                .map_or(&[][..], |range| &all[range.clone()]);
+            if used < cached.len() {
+                cached[used] = (pointer, entries);
+                used += 1;
+            }
+            entries
+        }
+    }
+
+    /// Reuse counts for different flaws often traverse the same steps. Cache
+    /// just the steps with effects of this sign/predicate, in their original
+    /// order. Bindings and orderings are deliberately checked by each caller.
+    /// Exact ground buckets retain the existing atom-specific path.
+    pub(crate) fn reuse_candidates(
+        &self,
+        plan: &Plan,
+        literal: LiteralRef<'_>,
+    ) -> Option<Rc<[ReuseCandidate]>> {
+        if self.achieves_atom.is_some() || plan.num_steps < 8 || plan.num_steps > 2048 {
+            return None;
+        }
+        let root = plan.steps.as_ref()?;
+        let key = (literal.atom().predicate.0, literal.negative());
+        let mut cache = self.reuse_candidates.borrow_mut();
+        if cache.steps.as_ptr() != Rc::as_ptr(root) {
+            cache.buckets.clear();
+            cache.entries = 0;
+            cache.steps = Rc::downgrade(root);
+        }
+        if let Some(candidates) = cache.buckets.get(&key) {
+            return Some(candidates.clone());
+        }
+        if cache.buckets.len() >= 16 || cache.entries + plan.num_steps + 2 > 4096 {
+            return None;
+        }
+        let candidates: Rc<[ReuseCandidate]> = chain::iter(&plan.steps)
+            .filter_map(|step| {
+                self.achiever_ranges
+                    .get(&(Rc::as_ptr(&step.action) as usize, key.0, key.1))
+                    .map(|effects| ReuseCandidate {
+                        step: step.clone(),
+                        effects: effects.clone(),
+                    })
+            })
+            .collect();
+        cache.entries += candidates.len();
+        cache.buckets.insert(key, candidates.clone());
+        Some(candidates)
+    }
+
     pub fn register_step(&self, step_id: usize, action: &Rc<StepAction>) {
+        let mut registered = self.registered_plan.borrow_mut();
+        if step_id <= registered.num_steps || step_id == GOAL_ID {
+            registered.dirty = true;
+        }
         self.step_var_types
             .borrow_mut()
             .insert(step_id, action.clone());
     }
 
+    pub(crate) fn open_occurrence(&self) -> usize {
+        let id = self.next_open_occurrence.get();
+        self.next_open_occurrence.set(
+            id.checked_add(1)
+                .expect("open-condition identity exhausted"),
+        );
+        id
+    }
+
     pub(crate) fn register_plan(&self, plan: &Plan) {
-        for step in chain::iter(&plan.steps) {
-            self.register_step(step.id, &step.action);
+        let mut registered = self.registered_plan.borrow_mut();
+        if !registered.dirty
+            && plan
+                .steps
+                .as_ref()
+                .is_some_and(|steps| registered.steps.as_ptr() == Rc::as_ptr(steps))
+        {
+            return;
         }
+        let mut actions = self.step_var_types.borrow_mut();
+        for step in chain::iter(&plan.steps) {
+            actions.insert(step.id, step.action.clone());
+        }
+        registered.steps = plan.steps.as_ref().map_or_else(Weak::new, Rc::downgrade);
+        registered.num_steps = plan.num_steps;
+        registered.dirty = false;
     }
 
     /// Re-points the step-action map at `plan`'s own newest step.
@@ -776,6 +1086,138 @@ impl Ord for QueuedPlan {
     }
 }
 
+/// The usual eager ADD rank contains one score and an optional FIFO/LIFO
+/// tiebreaker. Store its ID tag in padding beside the score; the exact ID stays
+/// in the plan. This replaces the six-term general rank in every queue slot.
+/// Equal scores use the same heap ordering as the general comparator.
+struct ScoreQueuedPlan {
+    plan: Rc<Plan>,
+    score: f32,
+    /// 0: no tie term, 1: FIFO, 2: LIFO. Fits in the score's alignment padding.
+    tie: u8,
+}
+
+impl ScoreQueuedPlan {
+    fn rank(&self) -> Rank {
+        let mut rank = Rank::from_slice(&[self.score]);
+        match self.tie {
+            1 => rank.push_fifo(self.plan.id.get()),
+            2 => rank.push_lifo(self.plan.id.get()),
+            _ => {}
+        }
+        rank
+    }
+}
+
+impl PartialEq for ScoreQueuedPlan {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == CmpOrdering::Equal
+    }
+}
+impl Eq for ScoreQueuedPlan {}
+impl PartialOrd for ScoreQueuedPlan {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for ScoreQueuedPlan {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        if self.tie != other.tie {
+            return self.rank().better_first(
+                &other.rank(),
+                || self.plan.id.get(),
+                || other.plan.id.get(),
+            );
+        }
+        self.score
+            .partial_cmp(&other.score)
+            .unwrap_or_else(|| self.score.is_nan().cmp(&other.score.is_nan()))
+            .reverse()
+            .then_with(|| match self.tie {
+                1 => other.plan.id.get().cmp(&self.plan.id.get()),
+                2 => self.plan.id.get().cmp(&other.plan.id.get()),
+                _ => CmpOrdering::Equal,
+            })
+    }
+}
+
+enum PlanQueue {
+    Scores(BinaryHeap<ScoreQueuedPlan>),
+    General(BinaryHeap<QueuedPlan>),
+}
+
+impl PlanQueue {
+    fn new(single_score: bool) -> Self {
+        if single_score {
+            Self::Scores(BinaryHeap::new())
+        } else {
+            Self::General(BinaryHeap::new())
+        }
+    }
+    fn push(&mut self, entry: QueuedPlan) {
+        match self {
+            Self::Scores(heap) => {
+                assert!(!entry.is_lazy, "lazy proxies require a general queue");
+                let (score, tie) = entry
+                    .rank
+                    .score_queue_key()
+                    .expect("queue configured for one score and optional ID");
+                heap.push(ScoreQueuedPlan {
+                    plan: entry.plan,
+                    score,
+                    tie,
+                });
+            }
+            Self::General(heap) => heap.push(entry),
+        }
+    }
+    fn pop(&mut self) -> Option<QueuedPlan> {
+        match self {
+            Self::Scores(heap) => heap.pop().map(|entry| {
+                let rank = entry.rank();
+                QueuedPlan {
+                    plan: entry.plan,
+                    rank,
+                    is_lazy: false,
+                }
+            }),
+            Self::General(heap) => heap.pop(),
+        }
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::Scores(heap) => heap.len(),
+            Self::General(heap) => heap.len(),
+        }
+    }
+    fn clear(&mut self) {
+        match self {
+            Self::Scores(heap) => heap.clear(),
+            Self::General(heap) => heap.clear(),
+        }
+    }
+    fn prune(&mut self, keep: usize) -> usize {
+        match self {
+            Self::Scores(heap) => crate::memory::prune_heap(heap, keep),
+            Self::General(heap) => crate::memory::prune_heap(heap, keep),
+        }
+    }
+    fn trim_all(queues: &mut [Self], keep: usize) -> usize {
+        let total: usize = queues.iter().map(Self::len).sum();
+        if total <= keep {
+            return 0;
+        }
+        queues
+            .iter_mut()
+            .filter(|queue| queue.len() != 0)
+            .map(|queue| {
+                let share = ((queue.len() as u128 * keep as u128) / total as u128) as usize;
+                queue.prune(share.max(1))
+            })
+            .sum()
+    }
+}
+
 pub enum Outcome {
     /// A complete (and, for lifted mode, fully instantiated) plan was found.
     Solved(Rc<Plan>),
@@ -874,8 +1316,8 @@ pub fn plan_with_progress(
 /// case counts as a visited plan.
 #[allow(clippy::too_many_arguments)]
 fn pop_next(
-    primary: &mut BinaryHeap<QueuedPlan>,
-    mut secondary: Option<&mut BinaryHeap<QueuedPlan>>,
+    primary: &mut PlanQueue,
+    mut secondary: Option<&mut PlanQueue>,
     ctx: &SearchContext,
     is_lazy: bool,
     is_gbfs: bool,
@@ -1122,7 +1564,7 @@ fn has_unreachable_new_open_cond(ctx: &SearchContext, parent: &Plan, child: &Pla
         if oc.step_id != new_step_id {
             continue;
         }
-        let (v, _) = crate::planning_graph::formula_value(
+        let (v, _) = crate::planning_graph::shared_formula_value(
             &pg,
             &ctx.domain.predicates,
             &type_ctx,
@@ -1189,12 +1631,14 @@ fn plan_impl(
     let prune_options = ctx.params.prune;
 
     // One pending-plan queue and generated-plan counter per flaw order.
-    let mut queues: Vec<BinaryHeap<QueuedPlan>> =
-        (0..n_orders).map(|_| BinaryHeap::new()).collect();
+    let single_score = is_bfs || (!is_gbfs && ctx.params.heuristic.score_queue());
+    let mut queues: Vec<PlanQueue> = (0..n_orders)
+        .map(|_| PlanQueue::new(single_score))
+        .collect();
     // Secondary queues (only allocated for dual-queue modes): FIFO for
     // LGBFS-D, h-ordered (GBFS rank) for ALT.
-    let mut secondary_queues: Vec<BinaryHeap<QueuedPlan>> = if is_dual || is_alt {
-        (0..n_orders).map(|_| BinaryHeap::new()).collect()
+    let mut secondary_queues: Vec<PlanQueue> = if is_dual || is_alt {
+        (0..n_orders).map(|_| PlanQueue::new(false)).collect()
     } else {
         Vec::new()
     };
@@ -1476,12 +1920,12 @@ fn plan_impl(
                 }
             }
 
-            let queued = queues.iter().map(BinaryHeap::len).sum();
+            let queued = queues.iter().map(PlanQueue::len).sum();
             max_queued = max_queued.max(queued);
             if let Some(bound) = bound.as_mut() {
                 if let Some(keep) = bound.trim_target(num_generated_plans, queued) {
-                    num_dropped += crate::memory::trim_all(&mut queues, keep);
-                    crate::memory::trim_all(&mut secondary_queues, keep);
+                    num_dropped += PlanQueue::trim_all(&mut queues, keep);
+                    PlanQueue::trim_all(&mut secondary_queues, keep);
                 }
             }
             if let Some(report) = progress.as_deref_mut() {
@@ -1881,6 +2325,120 @@ mod review_tests {
     use crate::heuristics::Heuristic;
     use crate::parser::{lower_domain, lower_problem, read_pddl, ParsedUnit};
 
+    #[test]
+    fn ground_effect_sharing_preserves_guards_timing_and_multiplicity() {
+        use crate::effect::EffectTime;
+        let atom = Atom {
+            predicate: crate::predicates::Predicate(0),
+            terms: vec![Term::Object(Object(0))],
+        };
+        let plain = Effect::new(Literal::Atom(atom.clone()));
+        let mut guarded = plain.clone();
+        guarded.condition = Rc::new(Formula::Atom(atom.clone()));
+        let mut strengthened = plain.clone();
+        strengthened.link_condition = Rc::new(Formula::False);
+        let mut quantified = plain.clone();
+        quantified.parameters = vec![Variable(0)];
+        let mut variable = plain.clone();
+        variable.literal = Literal::Atom(Atom {
+            predicate: atom.predicate,
+            terms: vec![Term::Variable(Variable(0))],
+        });
+        let mut early = plain.clone();
+        early.when = EffectTime::AtStart;
+        let negative = Effect::new(Literal::Negation(atom));
+        let effects = [
+            plain.clone(),
+            plain,
+            guarded,
+            strengthened,
+            quantified,
+            variable,
+            early,
+            negative,
+        ];
+        let mut sharing = GroundActionSharing::default();
+        let mut actions: Vec<_> = (0..2)
+            .map(|i| StepAction {
+                name: format!("a{i}"),
+                parameters: Vec::new(),
+                arguments: Vec::new(),
+                precondition: Rc::new(Formula::True),
+                effects: effects.iter().map(|e| Rc::new(e.clone())).collect(),
+                cost: 1,
+                var_types: vec![OBJECT],
+            })
+            .collect();
+        for action in &mut actions {
+            sharing.share(action);
+        }
+        drop(sharing);
+        for action in &actions {
+            assert_eq!(action.effects.len(), effects.len());
+            assert!(Rc::ptr_eq(&action.effects[0], &action.effects[1]));
+            for i in 2..effects.len() {
+                assert!(!Rc::ptr_eq(&action.effects[0], &action.effects[i]));
+            }
+        }
+        for i in 0..effects.len() {
+            assert_eq!(
+                Rc::ptr_eq(&actions[0].effects[i], &actions[1].effects[i]),
+                matches!(i, 0 | 1 | 6 | 7)
+            );
+        }
+    }
+
+    #[test]
+    fn shared_ground_literals_keep_duplicate_goal_occurrences_distinct() {
+        let ParsedUnit::Domain(d) = read_pddl(
+            "(define (domain shared) (:requirements :strips)
+             (:predicates (ready ?x) (done ?x))
+             (:action finish :parameters (?x ?y)
+              :precondition (and (ready ?x) (ready ?y)) :effect (done ?x)))",
+        )
+        .unwrap() else {
+            panic!("domain")
+        };
+        let domain = lower_domain(&d).unwrap();
+        let ParsedUnit::Problem(p) = read_pddl(
+            "(define (problem p) (:domain shared) (:objects a b)
+             (:init (ready a) (ready b)) (:goal (done a)))",
+        )
+        .unwrap() else {
+            panic!("problem")
+        };
+        let problem = lower_problem(&p, &domain).unwrap();
+        let params = Parameters {
+            ground_actions: true,
+            ..Parameters::default()
+        };
+        let ctx = SearchContext::new(&domain, &problem, &params);
+        let initial = Plan::make_initial_plan(&ctx).unwrap();
+        let mut children = Vec::new();
+        initial.refinements(&ctx, &mut children);
+        let mut plan = children
+            .into_iter()
+            .find(|p| {
+                let step = &p.steps.as_ref().unwrap().head;
+                step.action.arguments[0] == step.action.arguments[1]
+            })
+            .expect("finish a a");
+        let opens: Vec<_> = chain::iter(&plan.open_conds).collect();
+        assert_eq!(opens.len(), 2);
+        assert!(Rc::ptr_eq(&opens[0].condition, &opens[1].condition));
+        assert_ne!(opens[0].occurrence, opens[1].occurrence);
+        for remaining in [1, 0] {
+            ctx.register_plan(&plan);
+            let mut children = Vec::new();
+            plan.refinements(&ctx, &mut children);
+            assert_eq!(children.len(), 1);
+            plan = children.pop().unwrap();
+            assert_eq!(plan.num_open_conds, remaining);
+        }
+        assert!(plan.complete());
+        crate::validate::is_valid_solution(&plan, &ctx).unwrap();
+    }
+
     fn task() -> (Domain, Problem) {
         let ParsedUnit::Domain(d) = read_pddl(
             "(define (domain t) (:requirements :typing :strips)
@@ -1919,6 +2477,230 @@ mod review_tests {
         // 3 schemas x 5^2 untyped tuples = 75; only board/debark(c1|c2, a|b)
         // and sail(a<->b) satisfy `auto`/`place`/`=`.
         assert_eq!(ctx.ground_actions().len(), 10);
+    }
+
+    #[test]
+    fn reuse_ranges_preserve_exact_candidates_and_order_beyond_inline_cache() {
+        for ground in [false, true] {
+            let mut text =
+                String::from("(define (domain reuse) (:constants a b) (:predicates (p ?x) (q ?x))");
+            for i in 0..6 {
+                let (parameters, term) = if ground { ("", "a") } else { ("?x", "?x") };
+                text.push_str(&format!(
+                    "(:action a{i} :parameters ({parameters}) :precondition (and)
+                    :effect (and (p {term}) (q {term}) (not (p {term})) (p {term})))"
+                ));
+            }
+            text.push(')');
+            let ParsedUnit::Domain(parsed) = read_pddl(&text).unwrap() else {
+                panic!()
+            };
+            let domain = lower_domain(&parsed).unwrap();
+            let ParsedUnit::Problem(parsed) =
+                read_pddl("(define (problem p) (:domain reuse) (:init (p b)) (:goal (p a)))")
+                    .unwrap()
+            else {
+                panic!()
+            };
+            let problem = lower_problem(&parsed, &domain).unwrap();
+            let params = Parameters::default();
+            let ctx = SearchContext::new(&domain, &problem, &params);
+            assert_eq!(ctx.achieves_atom.is_some(), ground);
+            let mut actions = Vec::new();
+            for (action, _) in ctx.achieves_pred.values().flatten() {
+                if !actions.iter().any(|a| Rc::ptr_eq(a, action)) {
+                    actions.push(action.clone());
+                }
+            }
+            actions.push(ctx.goal_action.clone());
+            // Equal schema contents with a different identity are not indexed.
+            actions.push(Rc::new(schema_to_action(&domain.actions[0])));
+            assert!(actions.len() > 4);
+            let mut plan = Plan::make_initial_plan(&ctx).unwrap();
+            let mutable = Rc::get_mut(&mut plan).unwrap();
+            for (id, action) in actions.iter().cycle().take(24).enumerate() {
+                mutable.steps = chain::cons(
+                    crate::plan::Step {
+                        id: id + 1,
+                        action: action.clone(),
+                    },
+                    mutable.steps.clone(),
+                );
+                mutable.num_steps += 1;
+            }
+            let weak_steps = Rc::downgrade(plan.steps.as_ref().unwrap());
+            for predicate in 0..domain.predicates.len() {
+                for object in [Object(0), Object(1)] {
+                    let atom = Atom {
+                        predicate: crate::predicates::Predicate(predicate as u32),
+                        terms: vec![Term::Object(object)],
+                    };
+                    for literal in [Literal::Atom(atom.clone()), Literal::Negation(atom)] {
+                        let all = ctx.literal_achievers(&literal).unwrap_or(&[]);
+                        let mut lookup = ctx.reuse_achievers((&literal).into());
+                        let candidates = ctx.reuse_candidates(&plan, (&literal).into());
+                        assert_eq!(candidates.is_none(), ground);
+                        if let Some(candidates) = candidates {
+                            let repeat = ctx.reuse_candidates(&plan, (&literal).into()).unwrap();
+                            assert!(Rc::ptr_eq(&candidates, &repeat));
+                            let expected: Vec<_> = chain::iter(&plan.steps)
+                                .flat_map(|step| {
+                                    all.iter()
+                                        .filter(move |(action, _)| Rc::ptr_eq(action, &step.action))
+                                        .map(move |(_, effect)| (step.id, *effect))
+                                })
+                                .collect();
+                            let actual: Vec<_> = candidates
+                                .iter()
+                                .flat_map(|candidate| {
+                                    all[candidate.effects.clone()]
+                                        .iter()
+                                        .map(move |(_, effect)| (candidate.step.id, *effect))
+                                })
+                                .collect();
+                            assert_eq!(actual, expected);
+                        }
+                        for action in actions.iter().chain(actions.iter().rev()).cycle().take(50) {
+                            let expected: Vec<_> = all
+                                .iter()
+                                .filter(|(a, _)| Rc::ptr_eq(a, action))
+                                .map(|(_, index)| *index)
+                                .collect();
+                            let (entries, allocations) =
+                                crate::alloc_test::allocations_during(|| lookup(action));
+                            assert_eq!(allocations, 0);
+                            let actual: Vec<_> = entries
+                                .iter()
+                                .filter(|(a, _)| Rc::ptr_eq(a, action))
+                                .map(|(_, index)| *index)
+                                .collect();
+                            assert_eq!(actual, expected);
+                        }
+                    }
+                }
+            }
+            if !ground {
+                let literal = Literal::Atom(Atom {
+                    predicate: crate::predicates::Predicate(0),
+                    terms: vec![Term::Object(Object(0))],
+                });
+                let parent = ctx.reuse_candidates(&plan, (&literal).into()).unwrap();
+                let action = ctx.literal_achievers(&literal).unwrap()[0].0.clone();
+                let mut sibling = Plan::make_initial_plan(&ctx).unwrap();
+                let mutable = Rc::get_mut(&mut sibling).unwrap();
+                mutable.steps = chain::cons(
+                    crate::plan::Step {
+                        id: usize::MAX - 1,
+                        action,
+                    },
+                    plan.steps.clone(),
+                );
+                mutable.num_steps = plan.num_steps + 1;
+                let candidates = ctx.reuse_candidates(&sibling, (&literal).into()).unwrap();
+                assert_eq!(candidates[0].step.id, usize::MAX - 1);
+                assert_eq!(candidates.len(), parent.len() + 1);
+                assert_eq!(
+                    ctx.reuse_candidates(&plan, (&literal).into())
+                        .unwrap()
+                        .len(),
+                    parent.len()
+                );
+                // Exceeding the scratch budget selects the original scan.
+                let mut cache = ctx.reuse_candidates.borrow_mut();
+                cache.buckets.clear();
+                cache.entries = 4096;
+                drop(cache);
+                assert!(ctx.reuse_candidates(&plan, (&literal).into()).is_none());
+            }
+            drop(plan);
+            assert!(
+                weak_steps.upgrade().is_none(),
+                "reuse candidates retain the step history"
+            );
+        }
+    }
+
+    #[test]
+    fn step_registry_preserves_large_ids_and_sibling_types() {
+        let (domain, problem) = task();
+        let params = Parameters::default();
+        let ctx = SearchContext::new(&domain, &problem, &params);
+        let first = Rc::new(schema_to_action(&domain.actions[0]));
+        let second = Rc::new(schema_to_action(&domain.actions[1]));
+        let ids = [1, 65535, 65536, usize::MAX - 1, GOAL_ID];
+        for id in ids {
+            ctx.register_step(id, &first);
+        }
+        for id in ids.into_iter().step_by(2) {
+            ctx.register_step(id, &second);
+        }
+        for (i, id) in ids.into_iter().enumerate() {
+            let action = if i % 2 == 0 { &second } else { &first };
+            assert!(Rc::ptr_eq(&ctx.step_action(id).unwrap(), action));
+            assert_eq!(ctx.var_type(Variable(0), id), action.var_types[0]);
+        }
+        assert!(ctx.step_action(2).is_none());
+    }
+
+    #[test]
+    fn repeated_plan_registration_restores_overwritten_and_sibling_types() {
+        let (domain, problem) = task();
+        let params = Parameters::default();
+        let ctx = SearchContext::new(&domain, &problem, &params);
+        let initial = Plan::make_initial_plan(&ctx).unwrap();
+        ctx.register_plan(&initial);
+        let mut children = Vec::new();
+        initial.refinements(&ctx, &mut children);
+        assert_eq!(children.len(), 2);
+        for child in [&children[0], &children[1], &children[0]] {
+            let action = &child.steps.as_ref().unwrap().head.action;
+            ctx.register_plan(child);
+            ctx.register_plan(child);
+            assert!(Rc::ptr_eq(&ctx.step_action(1).unwrap(), action));
+            // Tentative new-step registration leaves existing types intact.
+            ctx.register_step(2, &ctx.goal_action);
+            ctx.register_plan(child);
+            assert!(Rc::ptr_eq(&ctx.step_action(1).unwrap(), action));
+            // Direct edits at existing or synthetic IDs invalidate the cache.
+            for id in [1, INIT_ID, GOAL_ID] {
+                ctx.register_step(id, &ctx.goal_action);
+                ctx.register_plan(child);
+                let expected = match id {
+                    INIT_ID => &ctx.init_action,
+                    GOAL_ID => &ctx.goal_action,
+                    _ => action,
+                };
+                assert!(Rc::ptr_eq(&ctx.step_action(id).unwrap(), expected));
+            }
+        }
+    }
+
+    #[test]
+    fn link_literal_sharing_does_not_retain_conditions_or_literals() {
+        let (domain, problem) = task();
+        let params = Parameters::default();
+        let ctx = SearchContext::new(&domain, &problem, &params);
+        let condition = domain.actions[0].effects[0].literal.to_formula();
+        let literal = ctx.link_literal(&condition);
+        let again = ctx.link_literal(&condition);
+        assert!(Rc::ptr_eq(&literal, &again));
+        assert_eq!(*literal, domain.actions[0].effects[0].literal);
+        assert_eq!(Rc::strong_count(&condition), 1);
+        let weak = Rc::downgrade(&literal);
+        drop(literal);
+        drop(again);
+        assert!(
+            weak.upgrade().is_none(),
+            "cache must not retain literal data"
+        );
+        let replacement = ctx.link_literal(&condition);
+        assert_eq!(*replacement, domain.actions[0].effects[0].literal);
+        let weak = Rc::downgrade(&condition);
+        drop(condition);
+        assert!(
+            weak.upgrade().is_none(),
+            "cache must not retain formula data"
+        );
     }
 
     #[test]
@@ -1987,6 +2769,66 @@ mod review_tests {
     }
 
     #[test]
+    fn compact_score_queue_matches_general_heap_including_ties_and_pruning() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<ScoreQueuedPlan>(), 16);
+        assert!(std::mem::size_of::<ScoreQueuedPlan>() < std::mem::size_of::<QueuedPlan>());
+        let (domain, problem) = task();
+        let params = Parameters::default();
+        let ctx = SearchContext::new(&domain, &problem, &params);
+        let scores = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.25,
+        ];
+        for tie in 0..4 {
+            for keep in [0, 1, 17, 128] {
+                let mut compact = PlanQueue::new(true);
+                let mut general = PlanQueue::new(false);
+                for id in 0..128 {
+                    let plan = Plan::make_initial_plan(&ctx).unwrap();
+                    plan.id.set(usize::MAX - id);
+                    let mut rank = Rank::from_slice(&[scores[(id * 13 + id / 7) % scores.len()]]);
+                    match if tie == 3 { id % 3 } else { tie } {
+                        1 => rank.push_fifo(plan.id.get()),
+                        2 => rank.push_lifo(plan.id.get()),
+                        _ => {}
+                    }
+                    compact.push(QueuedPlan {
+                        plan: plan.clone(),
+                        rank,
+                        is_lazy: false,
+                    });
+                    general.push(QueuedPlan {
+                        plan,
+                        rank,
+                        is_lazy: false,
+                    });
+                }
+                assert_eq!(compact.prune(keep), general.prune(keep));
+                while let Some(a) = compact.pop() {
+                    let b = general.pop().unwrap();
+                    assert_eq!(
+                        a.plan.id.get(),
+                        b.plan.id.get(),
+                        "equal-rank heap order changed"
+                    );
+                    assert_eq!(
+                        a.rank.score_queue_key().unwrap().0.to_bits(),
+                        b.rank.score_queue_key().unwrap().0.to_bits()
+                    );
+                }
+                assert!(general.pop().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn queues_and_lazy_reranking_use_exact_plan_ids() {
         let (domain, problem) = task();
         for older in [1 << 24, usize::MAX - 1] {
@@ -2003,7 +2845,7 @@ mod review_tests {
                 let ctx = SearchContext::new(&domain, &problem, &params);
                 for (lazy, greedy) in [(false, false), (false, true), (true, true)] {
                     for ids in [[older, older + 1], [older + 1, older]] {
-                        let mut queue = BinaryHeap::new();
+                        let mut queue = PlanQueue::new(false);
                         for id in ids {
                             let plan = Plan::make_initial_plan(&ctx).unwrap();
                             plan.id.set(id);
@@ -2043,11 +2885,12 @@ mod review_tests {
         };
         let ctx = SearchContext::new(&domain, &problem, &params);
         let plan = Plan::make_initial_plan(&ctx).unwrap();
-        let mut queue = BinaryHeap::from([QueuedPlan {
+        let mut queue = PlanQueue::new(false);
+        queue.push(QueuedPlan {
             plan,
             rank: Rank::from_slice(&[0.0]),
             is_lazy: true,
-        }]);
+        });
         let (next, _) = pop_next(
             &mut queue, None, &ctx, true, true, false, false, &mut 0, &mut 0,
         );

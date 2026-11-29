@@ -517,6 +517,7 @@ dependencies = [
  "good_lp",
  "microlp",
  "pddl",
+ "smallvec",
  "thiserror",
 ]
 
