@@ -82,9 +82,18 @@ fn check_deadline(deadline: Option<Instant>) -> Result<(), Error> {
 /// disables abstract expansion so experiments observe the supplied hierarchy,
 /// and retains explicit delete effects for the STRIPS executor.
 pub fn load(input: Input<'_>, tools: &Tools, deadline: Option<Instant>) -> Result<Problem, Error> {
+    load_with_durations(input, tools, deadline, input::DurationMode::Unit)
+}
+
+pub fn load_with_durations(
+    input: Input<'_>,
+    tools: &Tools,
+    deadline: Option<Instant>,
+    durations: input::DurationMode,
+) -> Result<Problem, Error> {
     check_deadline(deadline)?;
     if let Input::Grounded(path) = input {
-        return read(path, deadline);
+        return read(path, deadline, durations);
     }
     let workspace = Workspace::new()?;
     let parsed = workspace.0.join("input.htn");
@@ -106,15 +115,19 @@ pub fn load(input: Input<'_>, tools: &Tools, deadline: Option<Instant>) -> Resul
         .arg(lifted)
         .arg(&grounded);
     run(&mut command, "PANDA grounder", &workspace, deadline)?;
-    read(&grounded, deadline)
+    read(&grounded, deadline, durations)
 }
 
-fn read(path: &Path, deadline: Option<Instant>) -> Result<Problem, Error> {
+fn read(
+    path: &Path,
+    deadline: Option<Instant>,
+    durations: input::DurationMode,
+) -> Result<Problem, Error> {
     let source =
         fs::read_to_string(path).map_err(|e| Error::Failed(format!("{}: {e}", path.display())))?;
     check_deadline(deadline)?;
-    let model =
-        input::read(&source).map_err(|e| Error::Failed(format!("{}: {e}", path.display())))?;
+    let model = input::read_with_durations(&source, durations)
+        .map_err(|e| Error::Failed(format!("{}: {e}", path.display())))?;
     check_deadline(deadline)?;
     Ok(model)
 }

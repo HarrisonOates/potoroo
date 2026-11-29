@@ -6,6 +6,24 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+fn external_tools() -> Option<pipeline::Tools> {
+    match (
+        std::env::var_os("POTOROO_HTN_PARSER"),
+        std::env::var_os("POTOROO_HTN_GROUNDER"),
+    ) {
+        (Some(parser), Some(grounder)) => Some(pipeline::Tools {
+            parser: parser.into(),
+            grounder: grounder.into(),
+        }),
+        _ => {
+            assert!(std::env::var_os("POTOROO_HTN_REQUIRE_EXTERNAL").is_none(),
+                "POTOROO_HTN_REQUIRE_EXTERNAL requires both POTOROO_HTN_PARSER and POTOROO_HTN_GROUNDER; integration cannot be skipped");
+            eprintln!("skipping external HTN integration: set POTOROO_HTN_PARSER and POTOROO_HTN_GROUNDER");
+            None
+        }
+    }
+}
+
 #[test]
 fn grounded_cli_requires_no_external_tools() {
     let path = std::env::temp_dir().join(format!("potoroo-htn-cli-{}.sas", std::process::id()));
@@ -31,14 +49,23 @@ fn grounded_cli_requires_no_external_tools() {
         String::from_utf8_lossy(&solved.stderr)
     );
     assert!(String::from_utf8_lossy(&solved.stdout).contains("==>\nroot 1\n1 root[] -> empty\n<=="));
-    for strategy in ["bfs", "astar", "gbfs"] {
-        for flaws in ["decomposition-first", "interleaved", "systematic"] {
+    for strategy in ["bfs", "astar", "gbfs", "makespan"] {
+        for flaws in [
+            "decomposition-first",
+            "interleaved",
+            "focused",
+            "systematic",
+        ] {
             let output = run(&["--grounded", "--search", strategy, "--flaws", flaws]);
             assert!(
                 output.status.success(),
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            if strategy == "makespan" {
+                assert!(String::from_utf8_lossy(&output.stderr)
+                    .contains("makespan=0 makespan_optimal=true duration=unit semantics=pocl"));
+            }
             let expected = format!("cost_optimal={}", strategy == "astar");
             assert!(String::from_utf8_lossy(&output.stderr).contains(&expected));
             let bounded = run(&[
@@ -53,6 +80,26 @@ fn grounded_cli_requires_no_external_tools() {
             assert_eq!(bounded.status.code(), Some(2));
         }
     }
+    let compact = run(&[
+        "--grounded",
+        "--search",
+        "makespan",
+        "--flaws",
+        "focused",
+        "--astar-tie",
+        "modification",
+        "--defer-makespan-frontier",
+        "--causal-makespan-bound",
+    ]);
+    assert!(
+        compact.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compact.stderr)
+    );
+    assert!(String::from_utf8_lossy(&compact.stderr).contains("makespan=0 makespan_optimal=true"));
+    let invalid = run(&["--grounded", "--search", "astar", "--causal-makespan-bound"]);
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("requires --search makespan"));
     for tdg in ["recompute", "lazy", "lazy-cached"] {
         for tie in ["fifo", "larger-g", "modification"] {
             let recomputed = run(&[
@@ -142,18 +189,8 @@ fn verify_panda_certificate(
     support_bound: bool,
     relaxed_bound: bool,
 ) {
-    let (Some(parser), Some(grounder)) = (
-        std::env::var_os("POTOROO_HTN_PARSER"),
-        std::env::var_os("POTOROO_HTN_GROUNDER"),
-    ) else {
-        eprintln!(
-            "skipping external HTN integration: set POTOROO_HTN_PARSER and POTOROO_HTN_GROUNDER"
-        );
+    let Some(tools) = external_tools() else {
         return;
-    };
-    let tools = pipeline::Tools {
-        parser: parser.into(),
-        grounder: grounder.into(),
     };
     let domain = PathBuf::from("examples/htn/interleave-domain.hddl");
     let problem = PathBuf::from("examples/htn/interleave-problem.hddl");
@@ -243,16 +280,8 @@ fn verify_with_panda(
 #[test]
 fn panda_verifies_original_methods_after_unit_cycle_pruning() {
     use potoroo::htn::{AStarTieBreak, SearchStrategy, TdgMode, UnitCyclePolicy};
-    let (Some(parser), Some(grounder)) = (
-        std::env::var_os("POTOROO_HTN_PARSER"),
-        std::env::var_os("POTOROO_HTN_GROUNDER"),
-    ) else {
-        eprintln!("skipping external HTN integration: set PANDA tool paths");
+    let Some(tools) = external_tools() else {
         return;
-    };
-    let tools = pipeline::Tools {
-        parser: parser.into(),
-        grounder: grounder.into(),
     };
     let root = std::env::temp_dir().join(format!("potoroo-htn-cycles-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
@@ -372,4 +401,159 @@ fn external_failures_and_deadlines_are_distinct_from_search_exhaustion() {
         matches!(missing, pipeline::Error::Failed(ref text) if text.contains("could not run PANDA grounder"))
     );
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn panda_makespan_and_frontend_provenance_verify_against_hddl() {
+    use potoroo::htn::{
+        input::DurationMode, makespan::validate_schedule, PrimitiveKind, SearchStrategy,
+    };
+    let Some(tools) = external_tools() else {
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("potoroo-htn-durations-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let domain = PathBuf::from("examples/htn/guards-domain.hddl");
+    let problem = PathBuf::from("examples/htn/guards-problem.hddl");
+    for durations in [DurationMode::Unit, DurationMode::Frontend] {
+        let model = pipeline::load_with_durations(
+            pipeline::Input::Hddl {
+                domain: &domain,
+                problem: &problem,
+            },
+            &tools,
+            Some(Instant::now() + Duration::from_secs(30)),
+            durations,
+        )
+        .unwrap();
+        if durations == DurationMode::Frontend {
+            assert!((0..model.actions().len())
+                .any(|t| model.primitive_kind(t) == Some(PrimitiveKind::MethodGuard)));
+            // A zero-cost source action stays a real action with duration one.
+            assert!(model.actions().iter().enumerate().any(|(t, a)| a.cost == 0
+                && model.primitive_kind(t) == Some(PrimitiveKind::Action)
+                && model.duration(t) == 1));
+        }
+        for (prune, causal) in [(false, false), (true, false), (true, true)] {
+            let result = search(
+                &model,
+                &Config {
+                    strategy: SearchStrategy::Makespan,
+                    flaws: potoroo::htn::FlawSelection::Focused,
+                    prune_missing_support: prune,
+                    causal_makespan_bound: causal,
+                    defer_makespan_frontier: true,
+                    node_limit: Some(10000),
+                    ..Config::default()
+                },
+            )
+            .unwrap();
+            let Outcome::Solved(s) = result.outcome else {
+                panic!("expected makespan solution");
+            };
+            let expected = if durations == DurationMode::Unit {
+                3
+            } else {
+                2
+            };
+            assert_eq!(s.schedule.as_ref().unwrap().makespan, expected);
+            assert_eq!(
+                validate_schedule(&model, &s.certificate, s.schedule.as_ref().unwrap()).unwrap(),
+                expected
+            );
+            verify_with_panda(
+                &tools,
+                &domain,
+                &problem,
+                &s.certificate.to_panda(&model).unwrap(),
+                &root,
+            );
+        }
+    }
+    let cli = Command::new(env!("CARGO_BIN_EXE_potoroo-htn"))
+        .args([
+            "--search",
+            "makespan",
+            "--durations",
+            "frontend",
+            "--prune-missing-support",
+        ])
+        .arg("--parser")
+        .arg(&tools.parser)
+        .arg("--grounder")
+        .arg(&tools.grounder)
+        .arg(&domain)
+        .arg(&problem)
+        .output()
+        .unwrap();
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    assert!(String::from_utf8_lossy(&cli.stderr)
+        .contains("makespan=2 makespan_optimal=true duration=frontend"));
+    verify_with_panda(
+        &tools,
+        &domain,
+        &problem,
+        &String::from_utf8_lossy(&cli.stdout),
+        &root,
+    );
+    // PANDA inserts a primitive no-op for an empty method. Its explicit
+    // bookkeeping origin must survive grounding and yield a zero-span plan.
+    let empty_domain = root.join("empty-domain.hddl");
+    let empty_problem = root.join("empty-problem.hddl");
+    fs::write(&empty_domain, "(define (domain empty) (:requirements :typing :hierarchy) (:predicates (unused)) (:task root :parameters ()) (:method nothing :parameters () :task (root) :subtasks ()))").unwrap();
+    fs::write(&empty_problem, "(define (problem empty-example) (:domain empty) (:htn :parameters () :subtasks (root)) (:init))").unwrap();
+    let model = pipeline::load_with_durations(
+        pipeline::Input::Hddl {
+            domain: &empty_domain,
+            problem: &empty_problem,
+        },
+        &tools,
+        Some(Instant::now() + Duration::from_secs(30)),
+        DurationMode::Frontend,
+    )
+    .unwrap();
+    assert!((0..model.actions().len())
+        .any(|t| model.primitive_kind(t) == Some(PrimitiveKind::Bookkeeping)));
+    let result = search(
+        &model,
+        &Config {
+            strategy: SearchStrategy::Makespan,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    let Outcome::Solved(s) = result.outcome else {
+        panic!("expected empty method solution");
+    };
+    assert_eq!(s.schedule.as_ref().unwrap().makespan, 0);
+    verify_with_panda(
+        &tools,
+        &empty_domain,
+        &empty_problem,
+        &s.certificate.to_panda(&model).unwrap(),
+        &root,
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn duration_metadata_is_complete_explicit_and_strict() {
+    use potoroo::htn::input::{read_with_durations, DurationMode};
+    let base = "0\n0\n0\n0\n0\n2\n0\n-1\n-1\n-1\n1\n-1\n-1\n-1\n-1\n-1\n3\n0 __method_precondition_user[]\n0 ordinary-name[]\n1 root[]\n2\n1\nm\n2\n0 1 -1\n0 1 -1\n";
+    let metadata = "; potoroo-durations-v1 2\n; potoroo-duration 0 action\n; potoroo-duration 1 method-guard\n";
+    let source = format!("{base}{metadata}");
+    let p = read_with_durations(&source, DurationMode::Frontend).unwrap();
+    assert_eq!((p.duration(0), p.duration(1)), (1, 0));
+    let p = read_with_durations(&source, DurationMode::Unit).unwrap();
+    assert_eq!((p.duration(0), p.duration(1)), (1, 1));
+    for tail in ["", "; potoroo-durations-v2 2\n", "; potoroo-durations-v1 2\n; potoroo-duration 0 action\n",
+        "; potoroo-durations-v1 2\n; potoroo-duration 0 action\n; potoroo-duration 0 method-guard\n",
+        "; potoroo-durations-v1 2\n; potoroo-duration 0 action\n; potoroo-duration 2 method-guard\n",
+        "; potoroo-durations-v1 2\n; potoroo-duration 0 action\n; potoroo-duration 1 unsupported\n"] {
+        assert!(read_with_durations(&format!("{base}{tail}"), DurationMode::Frontend).is_err(), "{tail}");
+    }
 }

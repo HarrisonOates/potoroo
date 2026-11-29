@@ -1,0 +1,57 @@
+name: HTN integration
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: htn-integration-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  panda:
+    name: PANDA HDDL to verified HTN plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      POTOROO_HTN_REQUIRE_EXTERNAL: '1'
+      POTOROO_HTN_PARSER: ${{ github.workspace }}/.ci/panda-parser/pandaPIparser
+      POTOROO_HTN_GROUNDER: ${{ github.workspace }}/.ci/panda-grounder/pandaPIgrounder
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: panda-planner-dev/pandaPIparser
+          ref: 88c0995c72c5ce2685e9546ec153a3545977ed81
+          path: .ci/panda-parser
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: panda-planner-dev/pandaPIgrounder
+          ref: b04ff7bcca710ae80a1ce73b8c027f0224565afc
+          path: .ci/panda-grounder
+          submodules: recursive
+          persist-credentials: false
+      - name: Install frontend build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y g++ make bison flex gengetopt unzip patch
+      - name: Build pinned frontends with explicit duration provenance
+        run: python3 scripts/htn/build_panda.py .ci/panda-parser .ci/panda-grounder
+      - run: rustup toolchain install 1.99.1 --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: htn-panda
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Require real grounding and independent certificate verification
+        run: cargo +1.99.1 test --locked --features htn --test htn_pipeline
+      - name: Check makespan and resource limits against independent oracles
+        run: cargo +1.99.1 test --locked --features htn --test htn_makespan

@@ -1,0 +1,6 @@
+(define (problem guarded-example)
+  (:domain guards)
+  (:htn :parameters () :subtasks (root))
+  (:init (= (total-cost) 0))
+  (:goal (done))
+  (:metric minimize (total-cost)))

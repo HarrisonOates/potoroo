@@ -22,8 +22,24 @@ Input files may appear in either order; a single file or stdin may contain a
 domain and problems. Plans are printed to stdout. Add `-v` for search progress.
 
 [Fast Downward](https://github.com/aibasel/downward) is required for
-`--fdr-pocl` and some heuristics. The optional HTN executable is built with
-`--features htn`.
+`--fdr-pocl` and some heuristics.
+
+## HTN
+
+Build the separate planner with `cargo build --release --features htn --bin potoroo-htn`.
+It accepts HDDL through PANDA, or grounded PANDA files via `--grounded`, and supports
+cost search and POCL makespan search. For example:
+
+```sh
+target/release/potoroo-htn --grounded problem.sas --search makespan \
+  --flaws focused --astar-tie modification --prune-missing-support \
+  --defer-makespan-frontier --frontier-limit 200000 --time-limit 60
+```
+
+Durations default to one per grounded primitive. `--durations frontend` uses
+explicit provenance to assign zero duration to method guards and bookkeeping.
+See the [HTN guide](src/htn/README.md) for frontend builds, certificate semantics,
+flag compatibility, resource limits and required PANDA integration tests.
 
 ## Documentation
 

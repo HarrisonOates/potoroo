@@ -5,6 +5,20 @@ pub type FactId = usize;
 pub type TaskId = usize;
 pub type MethodId = usize;
 
+/// Frontend provenance, independent of action cost and spelling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrimitiveKind {
+    Action,
+    MethodGuard,
+    Bookkeeping,
+}
+
+impl PrimitiveKind {
+    pub fn duration(self) -> u64 {
+        u64::from(self == Self::Action)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Action {
     pub cost: u64,
@@ -39,6 +53,8 @@ pub struct Problem {
     pub(crate) goal: Vec<FactId>,
     pub(crate) root: TaskId,
     pub(crate) methods_by_task: Vec<Vec<MethodId>>,
+    primitive_kinds: Option<Vec<PrimitiveKind>>,
+    minimum_duration: u64,
 }
 
 impl Problem {
@@ -111,6 +127,8 @@ impl Problem {
             goal,
             root,
             methods_by_task,
+            primitive_kinds: None,
+            minimum_duration: 1,
         })
     }
 
@@ -134,6 +152,34 @@ impl Problem {
     }
     pub fn root(&self) -> TaskId {
         self.root
+    }
+
+    /// Opt into explicit frontend timing. All primitives require provenance;
+    /// partial annotations cannot silently turn unknown auxiliaries into actions.
+    pub fn with_primitive_kinds(mut self, kinds: Vec<PrimitiveKind>) -> Result<Self, String> {
+        if kinds.len() != self.actions.len() {
+            return Err("duration metadata must cover every primitive exactly once".into());
+        }
+        self.minimum_duration = kinds.iter().map(|k| k.duration()).min().unwrap_or(1);
+        self.primitive_kinds = Some(kinds);
+        Ok(self)
+    }
+
+    pub fn primitive_kind(&self, task: TaskId) -> Option<PrimitiveKind> {
+        self.primitive_kinds.as_ref().map(|kinds| kinds[task])
+    }
+
+    pub fn duration(&self, task: TaskId) -> u64 {
+        assert!(task < self.actions.len());
+        self.primitive_kind(task).map_or(1, PrimitiveKind::duration)
+    }
+
+    pub fn has_duration_metadata(&self) -> bool {
+        self.primitive_kinds.is_some()
+    }
+
+    pub(crate) fn minimum_duration(&self) -> u64 {
+        self.minimum_duration
     }
 }
 

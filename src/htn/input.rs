@@ -1,10 +1,62 @@
 //! Reader for the grounded PANDA format (not Fast Downward SAS+).
 //! Parsing is positional, ignoring blank lines and whole-line comments.
-use super::model::{Action, Method, Problem, Task};
+use super::model::{Action, Method, PrimitiveKind, Problem, Task};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum DurationMode {
+    /// Every grounded primitive takes one unit, independently of cost.
+    #[default]
+    Unit,
+    /// Require complete frontend provenance: actions take one unit, auxiliaries zero.
+    Frontend,
+}
+
+pub fn read_with_durations(source: &str, mode: DurationMode) -> Result<Problem, String> {
+    let problem = read(source)?;
+    if mode == DurationMode::Unit {
+        return Ok(problem);
+    }
+    let mut count = None;
+    let mut kinds = vec![None; problem.actions().len()];
+    for line in source.lines().map(str::trim) {
+        if let Some(value) = line.strip_prefix("; potoroo-durations-v1 ") {
+            if count.is_some() {
+                return Err("duplicate duration metadata header".into());
+            }
+            count = Some(
+                value
+                    .parse::<usize>()
+                    .map_err(|_| "invalid duration metadata count")?,
+            );
+        } else if let Some(row) = line.strip_prefix("; potoroo-duration ") {
+            let mut fields = row.split_whitespace();
+            let id = fields
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or("invalid duration task ID")?;
+            let kind = match fields.next() {
+                Some("action") => PrimitiveKind::Action,
+                Some("method-guard") => PrimitiveKind::MethodGuard,
+                Some("bookkeeping") => PrimitiveKind::Bookkeeping,
+                _ => return Err("unknown or unsupported frontend primitive provenance".into()),
+            };
+            if fields.next().is_some() || id >= kinds.len() || kinds[id].replace(kind).is_some() {
+                return Err("invalid or duplicate duration task entry".into());
+            }
+        } else if line.starts_with("; potoroo-duration") {
+            return Err("unsupported or malformed duration metadata version".into());
+        }
+    }
+    if count != Some(kinds.len()) || kinds.iter().any(Option::is_none) {
+        return Err("frontend durations require complete potoroo-durations-v1 metadata; use the patched PANDA frontend or --durations unit".into());
+    }
+    problem.with_primitive_kinds(kinds.into_iter().map(Option::unwrap).collect())
+}
 
 struct Lines<'a> {
-    remaining: std::iter::Peekable<std::vec::IntoIter<(usize, &'a str)>>,
+    remaining: std::iter::Peekable<Box<dyn Iterator<Item = (usize, &'a str)> + 'a>>,
     line: usize,
+    total_lines: usize,
 }
 
 impl<'a> Lines<'a> {
@@ -25,7 +77,7 @@ impl<'a> Lines<'a> {
 
     fn count(&mut self, what: &str) -> Result<usize, String> {
         let n = self.number(what)?;
-        if n > self.remaining.len() {
+        if n > self.total_lines.saturating_sub(self.line) {
             return Err(format!(
                 "line {}: {what} exceeds remaining input",
                 self.line
@@ -68,14 +120,15 @@ impl<'a> Lines<'a> {
 }
 
 pub fn read(source: &str) -> Result<Problem, String> {
-    let lines: Vec<_> = source
+    let total_lines = source.lines().count();
+    let lines = source
         .lines()
         .enumerate()
         .map(|(i, s)| (i + 1, s.trim()))
-        .filter(|(_, s)| !s.is_empty() && !s.starts_with(';'))
-        .collect();
+        .filter(|(_, s)| !s.is_empty() && !s.starts_with(';'));
     let mut input = Lines {
-        remaining: lines.into_iter().peekable(),
+        remaining: (Box::new(lines) as Box<dyn Iterator<Item = _>>).peekable(),
+        total_lines,
         line: 0,
     };
     let mut facts = Vec::new();

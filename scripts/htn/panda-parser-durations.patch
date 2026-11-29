@@ -1,0 +1,33 @@
+--- a/src/domain.hpp
++++ b/src/domain.hpp
+@@ -45,6 +45,8 @@
+ 	vector<literal> costExpression;
+ 
+ 	bool artificial;
++	// Explicit origin; unsupported transformations must fail closed for timing.
++	string potoroo_kind = "unsupported";
+ 
+ 	void check_integrity();
+ };
+--- a/src/domain.cpp
++++ b/src/domain.cpp
+@@ -66,6 +66,7 @@
+ 		task t; i++;
+ 		t.name = a.name;
+ 		t.artificial = isArtificial;
++		t.potoroo_kind = isArtificial ? "method-guard" : "action";
+ 		// sort out the constraints
+ 		for(variant<literal,conditional_effect> pl : p.first.first){
+ 			if (!holds_alternative<literal>(pl)) assert(false); // precondition cannot have conditional effects in it
+--- a/src/output.cpp
++++ b/src/output.cpp
+@@ -239,6 +239,9 @@
+ 	dout << "#number_primitive_tasks_and_number_abstract_tasks" << endl;
+ 	dout << primitive_tasks.size() << " " << abstract_tasks.size() << endl;
+ 
++	dout << "#potoroo-durations-v1 " << primitive_tasks.size() << endl;
++	for (size_t id = 0; id < primitive_tasks.size(); ++id)
++		dout << "#potoroo-duration " << id << " " << primitive_tasks[id].potoroo_kind << endl;
+ 	vector<size_t> outputTaskNumberOfArguments;
+ 	for (auto tt : task_out){
+ 		task t = tt.first;

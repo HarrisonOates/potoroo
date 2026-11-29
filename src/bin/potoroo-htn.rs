@@ -31,7 +31,10 @@ struct Cli {
     /// Grounder executable (default POTOROO_HTN_GROUNDER or pandaPIgrounder).
     #[arg(long)]
     grounder: Option<PathBuf>,
-    /// Queue policy; astar/gbfs use the TDG primitive-cost bound.
+    /// Makespan durations: unit (default), or explicit frontend provenance.
+    #[arg(long, value_enum, default_value = "unit")]
+    durations: potoroo::htn::input::DurationMode,
+    /// Queue policy; makespan uses critical-path TDG.
     #[arg(long, value_enum, default_value = "bfs")]
     search: SearchStrategy,
     /// Flaw policy; systematic commits support subtrees and uses last-achiever links.
@@ -40,7 +43,7 @@ struct Cli {
     /// TDG evaluation; recompute eagerly or lazily after decomposition choices.
     #[arg(long, value_enum, default_value_t = TdgMode::default())]
     tdg: TdgMode,
-    /// A* tie policy; ignored by bfs/gbfs. Action cost remains the primary key.
+    /// Tie policy for astar/makespan; makespan supports fifo and modification.
     #[arg(long, value_enum, default_value_t = AStarTieBreak::default())]
     astar_tie: AStarTieBreak,
     /// Prune unary decomposition round trips while preserving primitive plans.
@@ -52,6 +55,21 @@ struct Cli {
     /// Add lazy h_max precondition costs, sharing TDG reachability when possible.
     #[arg(long)]
     relaxed_bound: bool,
+    /// Makespan only: save frontier memory by recreating children when expanded.
+    #[arg(long)]
+    defer_makespan_frontier: bool,
+    /// Makespan only: lower-bound causal support arrival and its ordered tail.
+    #[arg(long)]
+    causal_makespan_bound: bool,
+    /// Makespan only: prune missing support without computing causal timings.
+    #[arg(long)]
+    prune_missing_support: bool,
+    /// Maximum live frontier entries; resource stops exit with status 2.
+    #[arg(long)]
+    frontier_limit: Option<usize>,
+    /// Soft Linux process RSS budget in MiB, sampled during HTN search.
+    #[arg(long)]
+    memory_limit_mib: Option<u64>,
     /// Generated-node limit, including the initial node.
     #[arg(short = 'l', long)]
     limit: Option<usize>,
@@ -110,7 +128,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         parser: cli.parser.unwrap_or(defaults.parser),
         grounder: cli.grounder.unwrap_or(defaults.grounder),
     };
-    let problem = match pipeline::load(input, &tools, deadline) {
+    let problem = match pipeline::load_with_durations(input, &tools, deadline, cli.durations) {
         Ok(problem) => problem,
         Err(pipeline::Error::Deadline) => {
             println!("no plan: time limit reached");
@@ -131,6 +149,11 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             unit_cycles: cli.unit_cycles,
             support_bound: cli.support_bound,
             relaxed_bound: cli.relaxed_bound,
+            defer_makespan_frontier: cli.defer_makespan_frontier,
+            causal_makespan_bound: cli.causal_makespan_bound,
+            prune_missing_support: cli.prune_missing_support,
+            frontier_limit: cli.frontier_limit,
+            memory_limit_mib: cli.memory_limit_mib,
         },
     )?;
     eprintln!("HTN: generated={} expanded={} decompositions={} links={} threat_orderings={} max_queued={} support_decompositions={} tdg_pruned={} cost_bound_pruned={} tdg_recomputed={} tdg_requeued={} tdg_cache_hits={} equal_f_expanded={} max_f_plateau={} unit_cycles_pruned={} support_evaluated={} support_tables={} support_cache_hits={} support_pruned={} relaxed_evaluated={} relaxed_cache_hits={} relaxed_shared={} relaxed_requeued={} relaxed_pruned={} elapsed={:.3}s",
@@ -145,9 +168,50 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         result.stats.relaxed_evaluated, result.stats.relaxed_cache_hits,
         result.stats.relaxed_shared, result.stats.relaxed_requeued, result.stats.relaxed_pruned,
         start.elapsed().as_secs_f64());
+    eprintln!("HTN: missing_support_evaluated={} missing_support_pruned={} loaded_rss_kib={} preprocess_rss_kib={} peak_rss_kib={}",
+        result.stats.missing_support_evaluated, result.stats.missing_support_pruned,
+        result.stats.loaded_rss_kib, result.stats.preprocess_rss_kib, result.stats.peak_rss_kib);
+    if cli.causal_makespan_bound {
+        eprintln!(
+            "HTN: causal_makespan_evaluated={} causal_makespan_raised={} causal_makespan_pruned={}",
+            result.stats.causal_makespan_evaluated,
+            result.stats.causal_makespan_raised,
+            result.stats.causal_makespan_pruned,
+        );
+    }
     match result.outcome {
         Outcome::Solved(solution) => {
             print!("{}", solution.certificate.to_panda(&problem)?);
+            if let Some(schedule) = &solution.schedule {
+                eprintln!(
+                    "HTN: makespan={} makespan_optimal={} duration={} semantics=pocl causal_support=ordinary",
+                    schedule.makespan, schedule.optimal, if problem.has_duration_metadata() { "frontend" } else { "unit" }
+                );
+                for &(a, b) in &schedule.orderings {
+                    eprintln!("HTN order: {a} < {b}");
+                }
+                for link in &schedule.links {
+                    eprintln!(
+                        "HTN link: {} --{}--> {}",
+                        link.producer, link.fact, link.consumer
+                    );
+                }
+                let mut starts = schedule.starts.clone();
+                starts.sort_by_key(|&(id, start)| (start, id));
+                for (id, start) in starts {
+                    let task = solution
+                        .certificate
+                        .steps
+                        .iter()
+                        .find(|s| s.id == id)
+                        .unwrap()
+                        .task;
+                    eprintln!(
+                        "HTN schedule: occurrence={id} start={start} duration={}",
+                        problem.duration(task)
+                    );
+                }
+            }
             eprintln!(
                 "HTN: primitive_occurrences={} cost={} refinement_depth={} cost_optimal={}",
                 solution.certificate.steps.len(),
@@ -166,6 +230,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 StopReason::NodeLimit => "node limit",
                 StopReason::DepthLimit => "refinement depth limit",
                 StopReason::Deadline => "time limit",
+                StopReason::FrontierLimit => "frontier limit",
+                StopReason::MemoryLimit => "memory limit",
             };
             println!("no plan: {reason} reached");
             Ok(ExitCode::from(2))

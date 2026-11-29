@@ -312,3 +312,59 @@ impl Plan {
         result
     }
 }
+
+/// Opt-in retained-object census. Rc chain cells are counted once even when
+/// shared by many entries. Matrix rows remain opaque to this HTN-only module:
+/// logical slots are reported, never mislabelled as allocated bytes.
+pub(crate) fn profile_retained<'a>(
+    plans: impl Iterator<Item = &'a Rc<Plan>>,
+    queued: usize,
+    heap_bytes: usize,
+) {
+    use std::collections::HashSet;
+    fn chain_cells<T>(
+        head: &Option<Rc<Chain<T>>>,
+        seen: &mut HashSet<usize>,
+        mut payload: impl FnMut(&T),
+    ) {
+        let mut next = head.as_ref();
+        while let Some(cell) = next {
+            if !seen.insert(Rc::as_ptr(cell) as usize) {
+                break;
+            }
+            payload(&cell.head);
+            next = cell.tail.as_ref();
+        }
+    }
+    let (mut unique, mut matrices, mut tasks, mut opens, mut links, mut history) = (
+        HashSet::new(),
+        HashSet::new(),
+        HashSet::new(),
+        HashSet::new(),
+        HashSet::new(),
+        HashSet::new(),
+    );
+    let mut history_child_bytes = 0;
+    let mut logical_slots = 0;
+    let mut active_occurrences = 0;
+    let mut retired_slots = 0;
+    for plan in plans {
+        if !unique.insert(Rc::as_ptr(plan) as usize) {
+            continue;
+        }
+        let active = plan.tasks().count();
+        active_occurrences += active;
+        if matrices.insert(Rc::as_ptr(&plan.orderings) as usize) {
+            logical_slots += plan.next_id - 1;
+            retired_slots += (plan.next_id - 1).saturating_sub(active);
+        }
+        chain_cells(&plan.tasks, &mut tasks, |_| {});
+        chain_cells(&plan.open, &mut opens, |_| {});
+        chain_cells(&plan.links, &mut links, |_| {});
+        chain_cells(&plan.history, &mut history, |d| {
+            history_child_bytes += d.children.capacity() * std::mem::size_of::<Occurrence>()
+        });
+    }
+    eprintln!("HTN_MEMORY queued={queued} heap_capacity_bytes={heap_bytes} unique_plans={} unique_matrices={} logical_order_slots={logical_slots} retired_order_slots={retired_slots} active_occurrences={active_occurrences} task_cells={} open_cells={} link_cells={} history_cells={} history_child_capacity_bytes={history_child_bytes}",
+        unique.len(), matrices.len(), tasks.len(), opens.len(), links.len(), history.len());
+}

@@ -6,12 +6,14 @@
 //! input; negative preconditions and method tests must be compiled by the
 //! frontend. Native conditional effects are rejected by the reader.
 pub mod input;
+pub mod makespan;
 pub mod model;
 pub mod modification;
 pub mod pipeline;
 pub mod plan;
 pub mod refine;
 mod relaxed;
+mod resources;
 pub mod search;
 mod support;
 pub mod tdg;
@@ -22,7 +24,7 @@ pub mod validate;
 #[cfg(test)]
 mod systematic_tests;
 
-pub use model::{Action, Method, Problem, Task};
+pub use model::{Action, Method, PrimitiveKind, Problem, Task};
 pub use modification::ModificationTdg;
 pub use refine::FlawSelection;
 pub use search::{

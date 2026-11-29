@@ -1,0 +1,69 @@
+--- a/src/model.h
++++ b/src/model.h
+@@ -217,6 +217,7 @@
+  */
+ struct Task: pandaPI::Operator<PredicateWithArguments>
+ {
++	std::string potoroo_kind = "unsupported";
+ 	
+ 	enum Type
+ 	{
+--- a/src/parser.cpp
++++ b/src/parser.cpp
+@@ -1,3 +1,4 @@
++#include <algorithm>
+ #include <cassert>
+ #include <fstream>
+ #include <functional>
+@@ -322,9 +323,19 @@
+ {
+ 	// Read the entire stream and remove comments
+ 	std::stringstream dataStream;
++	std::map<int, std::string> potoroo_kinds;
++	int potoroo_count = -1;
+ 	std::string line;
+ 	while (std::getline (is, line))
+ 	{
++		if (line.rfind("#potoroo-durations-v1 ", 0) == 0) {
++			std::istringstream row(line.substr(21));
++			if (potoroo_count != -1 || !(row >> potoroo_count) || potoroo_count < 0) return false;
++		} else if (line.rfind("#potoroo-duration ", 0) == 0) {
++			std::istringstream row(line.substr(17));
++			int id; std::string kind, extra;
++			if (!(row >> id >> kind) || (row >> extra) || !potoroo_kinds.emplace(id, kind).second) return false;
++		}
+ 		// Ignore comments
+ 		if (line.size () > 0 && line[0] == '#')
+ 			continue;
+@@ -335,6 +346,13 @@
+ 	try
+ 	{
+ 		parseInput (dataStream, output, outputProblem);
++		if (potoroo_count != -1 || !potoroo_kinds.empty()) {
++			if (potoroo_count != output.nPrimitiveTasks || int(potoroo_kinds.size()) != potoroo_count) return false;
++			for (int id = 0; id < potoroo_count; ++id) {
++				if (!potoroo_kinds.count(id)) return false;
++				output.tasks[id].potoroo_kind = potoroo_kinds.at(id);
++			}
++		}
+ 	}
+ 	catch (std::ifstream::failure & e)
+ 	{
+--- a/src/output.cpp
++++ b/src/output.cpp
+@@ -853,11 +853,15 @@
+ 		pout << 0 << " __noop" << std::endl;
+ 	}
+ 	
++	pout << "; potoroo-durations-v1 " << number_of_actions_in_output + (contains_empty_method ? 1 : 0) << std::endl;
++	int potoroo_id = 0;
++	if (contains_empty_method) pout << "; potoroo-duration " << potoroo_id++ << " bookkeeping" << std::endl;
+ 	// output names of primitives
+ 	for (const auto & [tID, _1, _2, _3, _4, instances] : output_actions){
+ 		GroundedTask & task = reachableTasks[tID];
+ 
+ 		for (const std::vector<int> & _cover_assignment : instances){
++			pout << "; potoroo-duration " << potoroo_id++ << " " << domain.tasks[task.taskNo].potoroo_kind << std::endl;
+ 			pout << 0 << " ";
+ 			write_task_name(pout,domain,task);
+ 			pout << std::endl;

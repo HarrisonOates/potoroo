@@ -43,6 +43,8 @@ pub enum FlawSelection {
     DecompositionFirst,
     /// Threats first, then the open condition with fewest possible refinements.
     Interleaved,
+    /// Commit future support to a chosen subtree, with ordinary delete threats.
+    Focused,
     /// Interleaved refinement with subtree support commitments and last-achiever links.
     #[default]
     Systematic,
@@ -90,6 +92,65 @@ impl Refinement {
 
 type Choices<'a> = Box<dyn Iterator<Item = Refinement> + 'a>;
 
+/// A focus constrains only its selected open condition. Other preconditions
+/// introduced by that decomposition may still use INIT or unrelated subtrees.
+pub(crate) fn initial_supports(problem: &Problem, plan: &Plan, open: OpenCondition) -> bool {
+    plan.support_focus.as_ref().is_none_or(|f| f.open != open)
+        && problem.initial.binary_search(&open.fact).is_ok()
+}
+
+pub(crate) fn eligible_supporter(
+    problem: &Problem,
+    plan: &Plan,
+    open: OpenCondition,
+    task: Occurrence,
+    tdg: Option<&Tdg>,
+) -> bool {
+    task.id != open.consumer
+        && !plan.ordered_before(open.consumer, task.id)
+        && plan
+            .support_focus
+            .as_ref()
+            .is_none_or(|f| f.open != open || f.candidates.contains(&task))
+        && if let Some(action) = problem.actions.get(task.task) {
+            action.add.binary_search(&open.fact).is_ok()
+        } else {
+            tdg.is_some_and(|g| g.may_add(task.task, open.fact))
+        }
+}
+
+/// Necessary support only: stop at the first eligible source, without timing
+/// arrays, method enumeration, or delete-threat analysis. None is cancellation.
+pub(crate) fn has_support(
+    problem: &Problem,
+    plan: &Plan,
+    tdg: &Tdg,
+    deadline: Option<Instant>,
+) -> Option<bool> {
+    for &open in plan.open_conditions() {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return None;
+        }
+        if initial_supports(problem, plan, open) {
+            continue;
+        }
+        let mut found = false;
+        for &task in plan.tasks() {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return None;
+            }
+            if eligible_supporter(problem, plan, open, task, Some(tdg)) {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
 fn decompositions(problem: &Problem, parent: Occurrence) -> Choices<'_> {
     Box::new(
         problem.methods_by_task[parent.task]
@@ -109,34 +170,17 @@ fn support_choices<'a>(
     plan: &'a Plan,
     open: OpenCondition,
     tdg: Option<&'a Tdg>,
-    systematic: bool,
+    focused: bool,
 ) -> Choices<'a> {
-    let eligible = move |t: &Occurrence| {
-        plan.support_focus
-            .as_ref()
-            .is_none_or(|focus| focus.candidates.contains(t))
-    };
-    let initial = (plan.support_focus.is_none()
-        && problem.initial.binary_search(&open.fact).is_ok())
-    .then_some(Refinement::Support(open, INIT_ID));
+    let eligible = move |t: &Occurrence| eligible_supporter(problem, plan, open, *t, tdg);
+    let initial =
+        initial_supports(problem, plan, open).then_some(Refinement::Support(open, INIT_ID));
     let existing = plan.tasks().filter_map(move |t| {
-        (eligible(t)
-            && t.id != open.consumer
-            && !plan.ordered_before(open.consumer, t.id)
-            && problem
-                .actions
-                .get(t.task)
-                .is_some_and(|a| a.add.binary_search(&open.fact).is_ok()))
-        .then_some(Refinement::Support(open, t.id))
+        (eligible(t) && problem.tasks[t.task].primitive).then_some(Refinement::Support(open, t.id))
     });
     let future = plan
         .tasks()
-        .filter(move |t| {
-            eligible(t)
-                && !problem.tasks[t.task].primitive
-                && !plan.ordered_before(open.consumer, t.id)
-                && tdg.is_some_and(|g| g.may_add(t.task, open.fact))
-        })
+        .filter(move |t| eligible(t) && !problem.tasks[t.task].primitive)
         .flat_map(move |&parent| {
             problem.methods_by_task[parent.task]
                 .iter()
@@ -146,7 +190,7 @@ fn support_choices<'a>(
                     parent,
                     method,
                     for_support: true,
-                    focus: systematic.then_some(open),
+                    focus: focused.then_some(open),
                 })
         });
     Box::new(initial.into_iter().chain(existing).chain(future))
@@ -163,6 +207,7 @@ pub(crate) fn choices<'a>(
 ) -> Option<Choices<'a>> {
     let compound = plan.compound(problem);
     let systematic = selection == FlawSelection::Systematic;
+    let focused = systematic || selection == FlawSelection::Focused;
     if selection == FlawSelection::DecompositionFirst {
         if let Some(parent) = compound {
             return Some(decompositions(problem, parent));
@@ -178,10 +223,10 @@ pub(crate) fn choices<'a>(
         ));
     }
     if let Some(focus) = &plan.support_focus {
-        debug_assert!(systematic);
+        debug_assert!(focused);
         // Selecting another flaw here could decompose unrelated subtrees and
         // undo the partition established by the support choice.
-        return Some(support_choices(problem, plan, focus.open, tdg, systematic));
+        return Some(support_choices(problem, plan, focus.open, tdg, focused));
     }
     let mut selected = None;
     let mut fewest = usize::MAX;
@@ -194,7 +239,7 @@ pub(crate) fn choices<'a>(
             break;
         }
         let mut count = 0;
-        for _ in support_choices(problem, plan, open, tdg, systematic).take(fewest) {
+        for _ in support_choices(problem, plan, open, tdg, focused).take(fewest) {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return None;
             }
@@ -209,7 +254,7 @@ pub(crate) fn choices<'a>(
         }
     }
     if let Some(open) = selected {
-        return Some(support_choices(problem, plan, open, tdg, systematic));
+        return Some(support_choices(problem, plan, open, tdg, focused));
     }
     Some(match compound {
         Some(parent) => decompositions(problem, parent),

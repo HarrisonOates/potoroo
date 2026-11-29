@@ -2084,7 +2084,6 @@ impl<'a> Planner<'a> {
                         is_lazy: false,
                     });
                     dead = true;
-                    stats.pruned = stats.pruned.wrapping_sub(1);
                 }
                 if report_layers
                     && requeue.is_none()
@@ -2142,7 +2141,11 @@ impl<'a> Planner<'a> {
                 });
                 let selected = self.select_flaw(&plan, &params.flaw_orders[current_order]);
                 let children = if dead {
-                    stats.pruned += 1;
+                    // A raised lookahead bound postpones expansion; it does
+                    // not prune the plan. Avoid a temporary counter underflow.
+                    if requeue.is_none() {
+                        stats.pruned += 1;
+                    }
                     Vec::new()
                 } else {
                     self.refine_selected(&plan, &selected)

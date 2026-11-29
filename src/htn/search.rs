@@ -28,9 +28,12 @@ pub enum SearchStrategy {
     /// TDG h only; satisficing, with no optimality guarantee.
     #[value(name = "gbfs")]
     Greedy,
+    /// Minimum unit-duration POCL makespan using critical-path TDG.
+    #[value(name = "makespan")]
+    Makespan,
 }
 
-/// Secondary ordering within an equal action-cost f-value. None of these
+/// Secondary ordering within an equal objective bound (cost or makespan). None of these
 /// policies changes the cost bound or resolves infinite recursive plateaus.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum AStarTieBreak {
@@ -53,7 +56,7 @@ pub struct Config {
     pub strategy: SearchStrategy,
     pub flaws: FlawSelection,
     pub tdg: TdgMode,
-    /// Only affects A*. Other strategies ignore this setting.
+    /// Affects A* and makespan; makespan accepts FIFO or modification.
     pub astar_tie: AStarTieBreak,
     /// Optional reduction of decomposition histories; preserves primitive plans.
     pub unit_cycles: UnitCyclePolicy,
@@ -61,6 +64,16 @@ pub struct Config {
     pub support_bound: bool,
     /// Add cached, lazy h_max; share propagation when TDG also needs evaluation.
     pub relaxed_bound: bool,
+    /// Makespan only: retain a parent plus refinement instead of each child plan.
+    pub defer_makespan_frontier: bool,
+    /// Makespan only: bound open support arrival plus the consumer's ordered tail.
+    pub causal_makespan_bound: bool,
+    /// Makespan only: reject opens with no eligible supporter, without timing.
+    pub prune_missing_support: bool,
+    /// Maximum live frontier entries; checked before insertion.
+    pub frontier_limit: Option<usize>,
+    /// Soft process RSS budget in MiB, sampled during HTN search (Linux).
+    pub memory_limit_mib: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +81,8 @@ pub enum StopReason {
     NodeLimit,
     DepthLimit,
     Deadline,
+    FrontierLimit,
+    MemoryLimit,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -102,6 +117,14 @@ pub struct Stats {
     pub relaxed_requeued: usize,
     /// Partial plans with relaxed-unreachable goals/committed preconditions.
     pub relaxed_pruned: usize,
+    pub causal_makespan_evaluated: usize,
+    pub causal_makespan_raised: usize,
+    pub causal_makespan_pruned: usize,
+    pub missing_support_evaluated: usize,
+    pub missing_support_pruned: usize,
+    pub loaded_rss_kib: u64,
+    pub peak_rss_kib: u64,
+    pub preprocess_rss_kib: u64,
     pub max_queued: usize,
     /// A* expansions with the same f as the preceding expansion; excludes requeues.
     pub equal_f_expanded: usize,
@@ -115,6 +138,7 @@ pub struct Solution {
     pub certificate: Certificate,
     pub cost: u64,
     pub cost_optimal: bool,
+    pub schedule: Option<super::makespan::Schedule>,
 }
 
 #[derive(Debug)]
@@ -241,7 +265,34 @@ impl Frontier {
 /// See also Yousefi et al., ICAPS 2025, on zero-cost recursive cycles in HTNs:
 /// https://yousefi.ai/static/papers/Yousefi2025Incompleteness.pdf
 pub fn search(problem: &Problem, config: &Config) -> Result<SearchResult, String> {
+    if config.strategy == SearchStrategy::Makespan {
+        return super::makespan::search(problem, config);
+    }
+    if config.causal_makespan_bound || config.prune_missing_support {
+        return Err(
+            "causal makespan bound / missing-support pruning requires --search makespan".into(),
+        );
+    }
     let mut stats = Stats::default();
+    let mut resources = super::resources::Monitor::new(config)?;
+    macro_rules! resource_check {
+        ($force:expr) => {
+            if let Some(reason) = resources.check(&mut stats, $force) {
+                return Ok(SearchResult {
+                    outcome: Outcome::Stopped(reason),
+                    stats,
+                });
+            }
+        };
+    }
+    resource_check!(true);
+    stats.loaded_rss_kib = stats.peak_rss_kib;
+    if config.frontier_limit == Some(0) {
+        return Ok(SearchResult {
+            outcome: Outcome::Stopped(StopReason::FrontierLimit),
+            stats,
+        });
+    }
     let expired = || config.deadline.is_some_and(|d| Instant::now() >= d);
     if expired() {
         return Ok(SearchResult {
@@ -273,11 +324,13 @@ pub fn search(problem: &Problem, config: &Config) -> Result<SearchResult, String
     } else {
         None
     };
+    resource_check!(true);
     let astar_tie = if config.strategy == SearchStrategy::AStar {
         config.astar_tie
     } else {
         AStarTieBreak::Fifo
     };
+    resource_check!(true);
     let modification = if astar_tie == AStarTieBreak::Modification {
         let Some(graph) = ModificationTdg::with_deadline(problem, config.deadline) else {
             return Ok(SearchResult {
@@ -289,6 +342,7 @@ pub fn search(problem: &Problem, config: &Config) -> Result<SearchResult, String
     } else {
         None
     };
+    resource_check!(true);
     let mut recompute = if config.tdg != TdgMode::Static {
         let Some(index) = Recompute::new(problem, config.deadline) else {
             return Ok(SearchResult {
@@ -303,6 +357,7 @@ pub fn search(problem: &Problem, config: &Config) -> Result<SearchResult, String
     } else {
         None
     };
+    resource_check!(true);
     let mut support = if config.support_bound {
         let Some(index) = SupportBound::new(problem, tdg.as_ref().unwrap(), config.deadline) else {
             return Ok(SearchResult {
@@ -314,6 +369,7 @@ pub fn search(problem: &Problem, config: &Config) -> Result<SearchResult, String
     } else {
         None
     };
+    resource_check!(true);
     let mut relaxed = if config.relaxed_bound {
         let Some(index) = RelaxedBound::new(problem, config.deadline) else {
             return Ok(SearchResult {
@@ -325,6 +381,7 @@ pub fn search(problem: &Problem, config: &Config) -> Result<SearchResult, String
     } else {
         None
     };
+    resource_check!(true);
     let unit_cycles = if config.unit_cycles == UnitCyclePolicy::Prune {
         let Some(index) = UnitCyclePruner::new(problem, config.deadline) else {
             return Ok(SearchResult {
@@ -336,6 +393,8 @@ pub fn search(problem: &Problem, config: &Config) -> Result<SearchResult, String
     } else {
         None
     };
+    resource_check!(true);
+    stats.preprocess_rss_kib = stats.peak_rss_kib;
     let mut queue = if config.strategy == SearchStrategy::BreadthFirst {
         Frontier::Fifo(VecDeque::new())
     } else {
@@ -443,6 +502,7 @@ pub fn search(problem: &Problem, config: &Config) -> Result<SearchResult, String
     let mut last_f = None;
     let mut f_run = 0;
     while let Some((mut node, secondary, serial)) = queue.pop() {
+        resource_check!(false);
         if expired() {
             return Ok(SearchResult {
                 outcome: Outcome::Stopped(StopReason::Deadline),
@@ -542,6 +602,7 @@ pub fn search(problem: &Problem, config: &Config) -> Result<SearchResult, String
                     certificate,
                     cost,
                     cost_optimal: config.strategy == SearchStrategy::AStar && !depth_cut,
+                    schedule: None,
                 }),
                 stats,
             });
@@ -555,6 +616,7 @@ pub fn search(problem: &Problem, config: &Config) -> Result<SearchResult, String
             });
         };
         for refinement in choices {
+            resource_check!(false);
             if expired() {
                 return Ok(SearchResult {
                     outcome: Outcome::Stopped(StopReason::Deadline),
@@ -692,6 +754,12 @@ pub fn search(problem: &Problem, config: &Config) -> Result<SearchResult, String
                 stats.cost_bound_pruned += 1;
                 cost_cut = true;
                 continue;
+            }
+            if config.frontier_limit.is_some_and(|n| queue.len() >= n) {
+                return Ok(SearchResult {
+                    outcome: Outcome::Stopped(StopReason::FrontierLimit),
+                    stats,
+                });
             }
             stats.generated += 1;
             let child_secondary = match astar_tie {

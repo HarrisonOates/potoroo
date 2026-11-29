@@ -47,7 +47,8 @@ jobs:
   test:
     name: Tests (${{ matrix.configuration }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Exhaustive lifted-FDR admissibility checks take over an hour locally.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
