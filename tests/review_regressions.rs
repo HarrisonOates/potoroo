@@ -526,3 +526,24 @@ fn restored_deletes_do_not_create_bogus_threats() {
         }
     }
 }
+
+/// An admissible lifted FDR lane beside an inadmissible one, or under a
+/// weight other than 1, does not give an optimal plan: say so.
+#[test]
+fn an_admissible_lane_in_a_non_optimal_configuration_warns() {
+    let run = |extra: &[&str]| {
+        let output = std::process::Command::new(assert_cmd::cargo::cargo_bin!("potoroo"))
+            .args(["--lifted-fdr", "-l", "200000"])
+            .args(extra)
+            .args(["examples/gripper-domain.pddl", "examples/gripper-2.pddl"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let warning = "not cost-optimal";
+    assert!(run(&["--lane=ZLIFO@TLMCUT", "--lane=ZLIFO@ADD"]).contains(warning));
+    assert!(!run(&["--lane=ZLIFO@TLMCUT"]).contains(warning));
+    // Inadmissible lanes alone claim nothing and need no warning.
+    assert!(!run(&["--lane=ZLIFO@ADD"]).contains(warning));
+}

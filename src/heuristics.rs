@@ -19,6 +19,8 @@ pub(crate) enum HVal {
     Oc,
     Uc,
     Buc,
+    /// Tie-break towards larger plan cost g (lower h among equal f).
+    MaxG,
     SPlusOc,
     Ucpop,
     Add,
@@ -177,6 +179,7 @@ impl Heuristic {
                 "OC" => HVal::Oc,
                 "UC" => HVal::Uc,
                 "BUC" => HVal::Buc,
+                "MAXG" => HVal::MaxG,
                 "S+OC" => HVal::SPlusOc,
                 "UCPOP" => HVal::Ucpop,
                 "LM" | "LANDMARKS" => HVal::Landmarks {
@@ -414,6 +417,10 @@ impl Heuristic {
                     let v = if plan.num_unsafes() > 0 { 1.0 } else { 0.0 };
                     rank.push(v);
                     grank.push(v);
+                }
+                HVal::MaxG => {
+                    rank.push(-g);
+                    grank.push(-g);
                 }
                 HVal::SPlusOc => {
                     let hterm = weight * plan.num_open_conds() as f32;

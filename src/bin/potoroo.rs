@@ -129,6 +129,10 @@ struct RunStats {
     nodes_visited: usize,
     preferred_generated: usize,
     preferred_selected: usize,
+    /// Preferred-set extraction time (`POTOROO_PREF_SET=cl`), nanoseconds.
+    preferred_nanos: u128,
+    preferred_passes: usize,
+    preferred_reused: usize,
     h_evals: usize,
     h_eval_ms: u128,
     pruned: usize,
@@ -155,6 +159,9 @@ impl RunStats {
         self.nodes_visited += stage.nodes_visited;
         self.preferred_generated += stage.preferred_generated;
         self.preferred_selected += stage.preferred_selected;
+        self.preferred_nanos += stage.preferred_nanos;
+        self.preferred_passes += stage.preferred_passes;
+        self.preferred_reused += stage.preferred_reused;
         self.h_evals += stage.h_evals;
         self.h_eval_ms += stage.h_eval_ms;
         self.pruned += stage.pruned;
@@ -196,6 +203,9 @@ impl From<potoroo::search::SearchStats> for RunStats {
             threat_forced: 0,
             preferred_generated: 0,
             preferred_selected: 0,
+            preferred_nanos: 0,
+            preferred_passes: 0,
+            preferred_reused: 0,
             h2: Default::default(),
             h2_runs: 0,
             h2_completed: 0,
@@ -222,6 +232,9 @@ impl From<potoroo::fdr_pocl::SearchStats> for RunStats {
             threat_forced: stats.threat_forced,
             preferred_generated: stats.preferred_generated,
             preferred_selected: stats.preferred_selected,
+            preferred_nanos: stats.preferred_nanos,
+            preferred_passes: stats.preferred_passes,
+            preferred_reused: stats.preferred_reused,
             h2: stats.h2,
             h2_runs: usize::from(stats.h2.status != potoroo::h2::Status::Disabled),
             h2_completed: usize::from(stats.h2.status == potoroo::h2::Status::Complete),
@@ -400,6 +413,15 @@ fn run() -> Result<ExitCode, String> {
         // Machine-readable benchmark line (stderr, opt-in). Kept off stdout so
         // the differential tests still diff stdout byte-for-byte.
         if std::env::var_os("POTOROO_STATS_JSON").is_some() {
+            if cli.fdr_pocl && stats.preferred_passes + stats.preferred_reused > 0 {
+                eprintln!(
+                    "PREF {{\"preferred_ms\":{},\"preferred_passes\":{},\"preferred_reused\":{},\"h_eval_ms\":{}}}",
+                    stats.preferred_nanos / 1_000_000,
+                    stats.preferred_passes,
+                    stats.preferred_reused,
+                    stats.h_eval_ms
+                );
+            }
             if cli.fdr_pocl {
                 let label = format!("FDR:{}", cli.stats_label());
                 eprintln!(
@@ -603,7 +625,26 @@ fn run_lifted_fdr(
             .copied()
             .unwrap_or(usize::MAX),
         time_limit: deadline.map(|d| d.saturating_duration_since(Instant::now())),
+        audit: match std::env::var("POTOROO_LFDR_AUDIT").as_deref() {
+            Err(_) | Ok("0") => potoroo::lifted_fdr::search::Audit::Off,
+            Ok("1") => potoroo::lifted_fdr::search::Audit::Lane,
+            Ok(kind) => potoroo::lifted_fdr::search::Audit::Shadow(
+                potoroo::lifted_fdr::heuristic::Kind::parse(kind)?,
+            ),
+        },
+        dead_h2: None,
     };
+    let admissible = config
+        .lanes
+        .iter()
+        .filter(|lane| lane.heuristic.admissible())
+        .count();
+    if admissible > 0 && (admissible < config.lanes.len() || config.weight != 1.0) {
+        eprintln!(
+            "warning: the plan is not cost-optimal: an admissible lane gives an optimal plan only \
+             when every lane is admissible and the weight is 1"
+        );
+    }
     let start = Instant::now();
     let (outcome, stats) =
         potoroo::lifted_fdr::solve(domain, problem, &config).map_err(|e| e.to_string())?;
@@ -626,6 +667,7 @@ fn run_lifted_fdr(
         if let Some(lane) = &stats.solved_by {
             eprintln!("Lifted FDR lane: {lane}");
         }
+        eprintln!("Lifted FDR cost_optimal={}", stats.cost_optimal);
         let [h, select, bind, refine, force, feasible] = stats.phase;
         eprintln!(
             "Lifted FDR time: heuristic {:.2}s | flaw selection {:.2}s | binding choice {:.2}s | refinement {:.2}s | forced threats {:.2}s | feasibility {:.2}s",
@@ -636,6 +678,54 @@ fn run_lifted_fdr(
             force.as_secs_f64(),
             feasible.as_secs_f64()
         );
+        if stats.probe_dead > 0 {
+            eprintln!("Lifted FDR probing: {} plans dead", stats.probe_dead);
+        }
+        if stats.nogood_checks > 0 {
+            eprintln!(
+                "Lifted FDR nogoods: {} checks | {} unfinishable | {} raised at pop | {} at generation",
+                stats.nogood_checks, stats.nogood_dead, stats.nogood_raised, stats.nogood_hits
+            );
+        }
+        if stats.learn_stored > 0 {
+            eprintln!(
+                "Lifted FDR learned: {} nogoods | {} matches tried | {} raised at pop | {} pruned in checks | {} raised at generation | {:.2}s",
+                stats.learn_stored,
+                stats.learn_tried,
+                stats.learn_pop,
+                stats.learn_dfs,
+                stats.learn_gen,
+                stats.learn_time.as_secs_f64()
+            );
+        }
+        if stats.learn_tries > 0 {
+            eprintln!(
+                "Lifted FDR generalised: {} of {} weaker plans dead",
+                stats.learn_general, stats.learn_tries
+            );
+        }
+        if stats.gen_split_checks > 0 {
+            eprintln!(
+                "Lifted FDR split at generation: {} kept of {} checked",
+                stats.gen_split_kept, stats.gen_split_checks
+            );
+        }
+        if stats.collapsed > 0 {
+            eprintln!(
+                "Lifted FDR collapsed: {} forced refinements applied in place",
+                stats.collapsed
+            );
+        }
+        if stats.zero_checks > 0 {
+            eprintln!(
+                "Lifted FDR zero-step: {} checks | {} found | {} raised | {} unknown | {:.2}s",
+                stats.zero_checks,
+                stats.zero_found,
+                stats.zero_raised,
+                stats.zero_checks - stats.zero_found - stats.zero_raised,
+                stats.zero_time.as_secs_f64()
+            );
+        }
     }
     let outcome = match outcome {
         Outcome::Solved(solution) => RunOutcome::Solved {
@@ -1086,6 +1176,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Cli>, String>
             "lane" => lanes.push(required_value!()),
             "preferred" => params.preferred_operators = true,
             "pea" => params.partial_expansion = true,
+            "positive-threats" => params.positive_threats = true,
             "pea-min" => {
                 let v = required_value!();
                 params.partial_expansion = true;
@@ -1235,10 +1326,11 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Cli>, String>
                 .map(|s| s.search_algorithm.unwrap_or(params.search_algorithm))
                 .collect()
         };
-        if algorithms
-            .iter()
-            .any(|s| !matches!(s, SearchAlgorithm::A | SearchAlgorithm::Gbfs))
-        {
+        if algorithms.iter().any(|s| {
+            !matches!(s, SearchAlgorithm::A | SearchAlgorithm::Gbfs)
+                && !(*s == SearchAlgorithm::LazyGbfs
+                    && std::env::var("POTOROO_PREF_SET").is_ok_and(|v| v == "cl"))
+        }) {
             return Err("--preferred supports A or GBFS search, including portfolio stages".into());
         }
     }
@@ -1320,6 +1412,7 @@ fn long_to_short(name: &str) -> Result<String, String> {
         "lane" => "lane",
         "preferred" => "preferred",
         "pea" => "pea",
+        "positive-threats" => "positive-threats",
         "pea-min" => "pea-min",
         "ground-actions" => "g",
         "heuristic" => "h",
@@ -1415,9 +1508,12 @@ fn print_help() {
          \x20 -f, --flaw-order=ORDER     flaw-selection order (default STATIC)\n\
          \x20     --fdr-pocl             ground POCL search over SAS+ variables\n\
          \x20     --lifted-fdr           lifted POCL search over schematic SAS+ variables\n\
-         \x20     --lane=ORDER[@HEUR][+deg]  a --lifted-fdr search lane (repeatable;\n\
-         \x20                            HEUR is ADD, PADD, ADDR or OC; +deg binds\n\
-         \x20                            threat-heavy variables); lanes run round-robin\n\
+         \x20     --lane=ORDER[@HEUR][+deg][+pm|-pm][*W]  a --lifted-fdr search lane\n\
+         \x20                            (repeatable; HEUR is ADD, PADD, ADDR, TADD, TADDR\n\
+         \x20                            or OC, or the admissible BLIND, LMCUT, TLMCUT,\n\
+         \x20                            OCLP, or LLMCUT, TLLMCUT and LHMAX, lifted rankings with no\n\
+         \x20                            ground task; +deg binds threat-heavy variables; +pm/-pm\n\
+         \x20                            sets path-max; *W weights h); lanes run round-robin\n\
          \x20 -g, --ground-actions       plan with ground actions\n\
          \x20 -h, --heuristic=HEUR       plan-ranking heuristic (default ADD/LIFO)\n\
          \x20 -l, --limit=N              search-node limit (or `unlimited`)\n\
@@ -1425,6 +1521,7 @@ fn print_help() {
          \x20     --pea                  partial-expansion A* (FDR A*): queue only children at\n\
          \x20                            the plan's f-value, re-queue it at the next one\n\
          \x20     --pea-min=K            --pea, but fully expand plans with <= K children\n\
+         \x20     --positive-threats     FDR: protect links against re-establishment (SNLP)\n\
          \x20     --max-queued=N         halve the open lists above N queued plans (incomplete)\n\
          \x20     --mem-mb=M             halve the open lists above M MB resident (incomplete)\n\
          \x20 -p, --prune=RULES          opt-in pruning: cutset, symbolic, supporters, threats, h2, edelete,\n\

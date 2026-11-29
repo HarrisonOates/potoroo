@@ -124,7 +124,7 @@ pub(crate) fn remaining(task: &Task, committed_cost: usize, backend: FdHeuristic
                 .evaluate(&[])?
                 .ff
         }
-        FdHeuristic::LmCut => crate::lmcut::FdrLmCut::new(task, ActionCost::Task)
+        FdHeuristic::LmCut => crate::lmcut_fdr::FdrLmCut::new(task, ActionCost::Task)
             .expect("validated native compilation")
             .evaluate([], task.goals.iter().copied())? as f32,
         _ => unreachable!("native compiled backend validated"),

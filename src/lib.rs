@@ -43,6 +43,11 @@ pub mod landmarks;
 pub mod lifted_fdr;
 pub mod lifted_mutex;
 pub(crate) mod lmcut;
+pub(crate) mod lmcut_fd;
+/// The ground FDR POCL planner's LM-cut (incremental, free committed actions,
+/// token landmarks); `lmcut` serves the lifted planner. Kept apart at the
+/// branch merge so neither search changes; unify later.
+pub(crate) mod lmcut_fdr;
 pub mod lplan;
 pub mod lpsas;
 pub mod memory;

@@ -170,6 +170,15 @@ impl ObjSet {
     }
 }
 
+impl ObjSet {
+    /// Counts a heap word buffer ([`super::memstat`]).
+    pub fn walk(&self, m: &mut super::memstat::Mem, kind: &'static str) {
+        if let Words::Heap(w) = &self.words {
+            m.alloc(kind, w.as_ptr() as *const u8, w.len() * 8);
+        }
+    }
+}
+
 impl FromIterator<Object> for ObjSet {
     fn from_iter<I: IntoIterator<Item = Object>>(iter: I) -> Self {
         let mut set = ObjSet::default();

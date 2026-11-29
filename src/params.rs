@@ -82,6 +82,11 @@ pub struct Parameters {
     /// With `partial_expansion`, plans with at most this many refinements are
     /// expanded fully: regenerating a few children saves little memory.
     pub partial_expansion_min: usize,
+    /// SNLP positive threats in FDR search (`--positive-threats`): a step
+    /// that may assign a link's protected value between producer and
+    /// consumer also threatens it, so sibling plans have disjoint
+    /// completions.
+    pub positive_threats: bool,
     /// Opt-in pruning rules from the POCL literature. All off by default; see
     /// [`PruneOptions`].
     pub prune: PruneOptions,
@@ -124,6 +129,7 @@ impl Default for Parameters {
             time_h_evals: false,
             preferred_operators: false,
             partial_expansion: false,
+            positive_threats: false,
             partial_expansion_min: 0,
             prune: PruneOptions::default(),
             max_queued: None,

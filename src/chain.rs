@@ -130,6 +130,38 @@ pub fn remove<T: PartialEq + Clone>(c: &Option<Rc<Chain<T>>>, x: &T) -> Option<R
     }
 }
 
+/// The chain without the elements `keep` rejects, in the same order, and how
+/// many remain. Only the prefix up to the last rejected element is copied;
+/// the suffix after it is shared.
+pub fn retain<T: Clone>(
+    c: &Option<Rc<Chain<T>>>,
+    mut keep: impl FnMut(&T) -> bool,
+) -> (Option<Rc<Chain<T>>>, usize) {
+    let mut prefix: Vec<T> = Vec::new();
+    // `prefix.len()` when the last rejected element was seen, and the node after it.
+    let mut cut: Option<(usize, Option<&Rc<Chain<T>>>)> = None;
+    let mut total = 0;
+    let mut node = c.as_ref();
+    while let Some(n) = node {
+        if keep(&n.head) {
+            prefix.push(n.head.clone());
+            total += 1;
+        } else {
+            cut = Some((prefix.len(), n.tail.as_ref()));
+        }
+        node = n.tail.as_ref();
+    }
+    let Some((kept_before, rest)) = cut else {
+        return (c.clone(), total);
+    };
+    let mut result = rest.cloned();
+    prefix.truncate(kept_before);
+    for head in prefix.into_iter().rev() {
+        result = cons(head, result);
+    }
+    (result, total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +210,24 @@ mod tests {
         let c = from_vec(&[1, 2, 2, 3]);
         let removed = remove(&c, &2);
         assert_eq!(to_vec(&removed), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn retain_shares_the_suffix_after_the_last_removal() {
+        let tail = from_vec(&[5, 6, 7]);
+        let c = cons(1, cons(2, cons(3, cons(2, tail.clone()))));
+        let (kept, n) = retain(&c, |&x| x != 2);
+        assert_eq!(to_vec(&kept), vec![1, 3, 5, 6, 7]);
+        assert_eq!(n, 5);
+        let mut node = kept.as_ref();
+        node = node.unwrap().tail.as_ref().unwrap().tail.as_ref();
+        assert!(Rc::ptr_eq(node.unwrap(), tail.as_ref().unwrap()));
+        let (same, n) = retain(&c, |_| true);
+        assert!(Rc::ptr_eq(same.as_ref().unwrap(), c.as_ref().unwrap()));
+        assert_eq!(n, 7);
+        let (none, n) = retain(&c, |_| false);
+        assert!(none.is_none());
+        assert_eq!(n, 0);
     }
 
     #[test]

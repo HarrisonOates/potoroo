@@ -35,10 +35,34 @@ struct Candidate {
     estimate: f32,
 }
 
+fn token_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("POTOROO_LFDR_TOKENFIRST").is_ok_and(|v| v == "1"))
+}
+
+/// Whether an open condition is a consumed value: its step requires the
+/// value and overwrites the same instance (a token, such as a free gripper).
+fn consumes(ctx: &Ctx, plan: &Plan, open: Open) -> bool {
+    if open.consumer() == super::plan::GOAL_ID {
+        return false;
+    }
+    let schema = ctx.schema_of(plan, open.consumer());
+    let cond = &schema.conditions[open.cond as usize];
+    schema
+        .assigns
+        .iter()
+        .any(|a| a.fact.var == cond.var && a.fact.inv == cond.inv && a.fact.value != cond.value)
+}
+
 pub fn select(ctx: &Ctx, plan: &Plan, order: &FlawSelectionOrder, estimator: &Estimator) -> Flaw {
     let threats: Vec<Threat> = chain::iter(&plan.threats).copied().collect();
     let mut threat_counts: Vec<Option<Option<usize>>> = vec![None; threats.len()];
-    let opens: Vec<Open> = chain::iter(&plan.opens).copied().collect();
+    let mut opens: Vec<Open> = plan.opens.iter().copied().collect();
+    // `POTOROO_LFDR_TOKENFIRST=1`: while some open condition is a consumed
+    // value, only those are candidates (they are linked first).
+    if token_first() && opens.iter().any(|o| consumes(ctx, plan, *o)) {
+        opens.retain(|o| consumes(ctx, plan, *o));
+    }
     let local_consumer = opens.first().map(|o| o.consumer());
     for criterion in order.criteria() {
         let mut candidates = Vec::new();
@@ -53,11 +77,16 @@ pub fn select(ctx: &Ctx, plan: &Plan, order: &FlawSelectionOrder, estimator: &Es
                 if refinements == 0 {
                     return Flaw::Dead;
                 }
-                let separable = !definite(ctx, plan, threat);
-                let applies = (criterion.non_separable && criterion.separable)
-                    || (criterion.separable && separable)
-                    || (criterion.non_separable && !separable);
-                if applies && refinements as i64 <= criterion.max_refinements as i64 {
+                // `definite` is consulted only when the criterion takes one
+                // kind of threat.
+                let applies = || {
+                    (criterion.non_separable && criterion.separable) || {
+                        let separable = !definite(ctx, plan, threat);
+                        (criterion.separable && separable)
+                            || (criterion.non_separable && !separable)
+                    }
+                };
+                if refinements as i64 <= criterion.max_refinements as i64 && applies() {
                     candidates.push(Candidate {
                         flaw: Flaw::Threat(*threat),
                         is_threat: true,
@@ -69,11 +98,28 @@ pub fn select(ctx: &Ctx, plan: &Plan, order: &FlawSelectionOrder, estimator: &Es
                 }
             }
         }
+        // Under `LR` an open condition is chosen over the current one only
+        // with strictly fewer refinements (ties go to the newer, scanned
+        // first), so counting can stop at the fewest so far. Conditions on
+        // `none` keep the uncapped count (`count_refinements` adds the limit
+        // for them).
+        let mut fewest: Option<usize> = None;
         for (position, open) in opens.iter().enumerate() {
             if !open_matches(ctx, plan, criterion, *open, local_consumer) {
                 continue;
             }
-            let refinements = if matches!(criterion.order, OrderType::Lr | OrderType::Mr) {
+            let refinements = if criterion.order == OrderType::Lr
+                && criterion.max_refinements == i32::MAX
+                && !matches!(
+                    ctx.condition(plan, open.consumer(), open.cond).value,
+                    super::task::LValue::None
+                ) {
+                let count = count_refinements(ctx, plan, *open, fewest.unwrap_or(usize::MAX));
+                if fewest.is_none_or(|f| count < f) {
+                    fewest = Some(count);
+                }
+                count
+            } else if matches!(criterion.order, OrderType::Lr | OrderType::Mr) {
                 count_refinements(ctx, plan, *open, usize::MAX)
             } else if criterion.max_refinements < i32::MAX {
                 count_refinements(ctx, plan, *open, criterion.max_refinements as usize + 1)

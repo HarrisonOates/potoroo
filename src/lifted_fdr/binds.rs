@@ -24,21 +24,23 @@ use super::pvec::PVec;
 pub type ClassId = u32;
 
 /// A short, mostly empty list of class ids: no allocation when empty, one
-/// shared slice otherwise (classes are cloned whenever a plan changes them).
+/// shared vector otherwise (classes are cloned whenever a plan changes them).
+/// A thin pointer, so that a class fits a 64-byte allocation.
 #[derive(Debug, Clone, Default)]
-struct IdList(Option<Rc<[ClassId]>>);
+struct IdList(Option<Rc<Vec<ClassId>>>);
 
 impl IdList {
     fn as_slice(&self) -> &[ClassId] {
-        self.0.as_deref().unwrap_or(&[])
+        self.0.as_deref().map_or(&[], |v| v.as_slice())
     }
 
     fn contains(&self, id: &ClassId) -> bool {
         self.as_slice().contains(id)
     }
 
-    fn set(&mut self, ids: Vec<ClassId>) {
-        self.0 = (!ids.is_empty()).then(|| ids.into());
+    fn set(&mut self, mut ids: Vec<ClassId>) {
+        ids.shrink_to_fit();
+        self.0 = (!ids.is_empty()).then(|| Rc::new(ids));
     }
 
     fn push(&mut self, id: ClassId) {
@@ -62,14 +64,83 @@ impl IdList {
     }
 }
 
+/// An optional `u32` in four bytes (`u32::MAX` for none).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Opt32(u32);
+
+impl Opt32 {
+    const NONE: Opt32 = Opt32(u32::MAX);
+
+    #[inline]
+    fn get(self) -> Option<u32> {
+        (self != Self::NONE).then_some(self.0)
+    }
+
+    #[inline]
+    fn of(v: Option<u32>) -> Opt32 {
+        match v {
+            Some(x) => {
+                debug_assert!(x != u32::MAX);
+                Opt32(x)
+            }
+            None => Self::NONE,
+        }
+    }
+}
+
+/// 40 bytes, so its `Rc` takes a 64-byte allocation.
 #[derive(Debug, Clone)]
 struct Class {
-    constant: Option<Object>,
-    domain: ObjSet,
-    distinct: IdList,
+    constant: Opt32,
     /// The class this one was merged into (union-find without path
     /// compression; merges link the newer class under the older).
-    forward: Option<ClassId>,
+    forward: Opt32,
+    domain: ObjSet,
+    distinct: IdList,
+}
+
+impl Class {
+    #[inline]
+    fn constant(&self) -> Option<Object> {
+        self.constant.get().map(Object)
+    }
+
+    #[inline]
+    fn set_constant(&mut self, o: Option<Object>) {
+        self.constant = Opt32::of(o.map(|o| o.0));
+    }
+
+    #[inline]
+    fn forward(&self) -> Option<ClassId> {
+        self.forward.get()
+    }
+}
+
+/// A plan's steps' schemas, step `id` at index `id - 1` ([`LBindings::steps`]).
+#[derive(Clone, Copy)]
+pub struct Steps<'a>(&'a PVec<(u32, u32)>);
+
+impl<'a> Steps<'a> {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &'a u32> + 'a {
+        self.0.iter().map(|(schema, _)| schema)
+    }
+}
+
+impl std::ops::Index<usize> for Steps<'_> {
+    type Output = u32;
+    #[inline]
+    fn index(&self, i: usize) -> &u32 {
+        &self.0[i].0
+    }
 }
 
 /// A resolved term: an object, or an unbound class.
@@ -84,20 +155,63 @@ pub type Constraint = (Term, usize, Term, usize, bool);
 
 #[derive(Debug, Clone, Default)]
 pub struct LBindings {
-    /// For real step `id`, its first slot (index `id - 1`) and the schema's
-    /// first global variable.
+    /// For real step `id` (index `id - 1`): its schema, and its first slot
+    /// minus the schema's first global variable (wrapping), so a variable's
+    /// slot is one addition. The plan's step list lives here, so a new step
+    /// copies one persistent vector rather than two.
     steps: PVec<(u32, u32)>,
     class_of: PVec<ClassId>,
     classes: PVec<Rc<Class>>,
     /// Classes changed since the last propagation: only constraints over
     /// them need revisiting. Empty in queued plans.
-    dirty: Vec<ClassId>,
+    dirty: Dirty,
+}
+
+/// A list of class ids, boxed so that the empty list every queued plan
+/// holds takes one word (a bare `Vec` would take three).
+#[allow(clippy::box_collection)]
+#[derive(Debug, Clone, Default)]
+struct Dirty(Option<Box<Vec<ClassId>>>);
+
+impl Dirty {
+    #[inline]
+    fn push(&mut self, c: ClassId) {
+        self.0.get_or_insert_with(Default::default).push(c);
+    }
+
+    fn take(&mut self) -> Vec<ClassId> {
+        self.0.take().map_or_else(Vec::new, |v| *v)
+    }
 }
 
 impl LBindings {
+    /// Counts the binding structures ([`super::memstat`]).
+    pub fn walk(&self, m: &mut super::memstat::Mem) {
+        self.steps.walk(m, "binds.steps", |_, _| {});
+        self.class_of.walk(m, "binds.class_of", |_, _| {});
+        self.classes.walk(m, "binds.classes", |c, m| {
+            if m.rc("binds.class", c) {
+                c.domain.walk(m, "binds.domain");
+                if let Some(ids) = &c.distinct.0 {
+                    if m.rc("binds.distinct", ids) {
+                        m.vec("binds.distinct", ids);
+                    }
+                }
+            }
+        });
+        if let Some(v) = &self.dirty.0 {
+            m.alloc(
+                "binds.dirty",
+                &**v as *const Vec<ClassId> as *const u8,
+                std::mem::size_of::<Vec<ClassId>>(),
+            );
+            m.vec("binds.dirty", v);
+        }
+    }
+
     /// Takes the classes changed since the last call.
     pub fn take_dirty(&mut self) -> Vec<ClassId> {
-        std::mem::take(&mut self.dirty)
+        self.dirty.take()
     }
 
     /// Marks a class as changed (a new constraint mentions it).
@@ -107,36 +221,51 @@ impl LBindings {
 
     /// Adds the next step's variables, each in its own class over `domains`
     /// (one per variable, in order).
-    pub fn add_step(&mut self, var_base: u32, domains: impl IntoIterator<Item = ObjSet>) {
+    pub fn add_step(
+        &mut self,
+        schema: u32,
+        var_base: u32,
+        domains: impl IntoIterator<Item = ObjSet>,
+    ) {
         let first_slot = self.class_of.len() as u32;
-        self.steps.push((first_slot, var_base));
+        self.steps.push((schema, first_slot.wrapping_sub(var_base)));
+        let first = self.classes.len() as ClassId;
+        let mut ids = Vec::new();
+        let mut new = Vec::new();
         for domain in domains {
-            let id = self.classes.len() as ClassId;
+            let id = first + ids.len() as ClassId;
             self.dirty.push(id);
             let constant = domain.single();
-            self.class_of.push(id);
-            self.classes.push(Rc::new(Class {
-                constant,
+            ids.push(id);
+            new.push(Rc::new(Class {
+                constant: Opt32::of(constant.map(|o| o.0)),
+                forward: Opt32::NONE,
                 domain,
                 distinct: IdList::default(),
-                forward: None,
             }));
         }
+        self.class_of.extend(ids);
+        self.classes.extend(new);
     }
 
     #[inline]
     fn slot(&self, v: Variable, step: usize) -> Option<u32> {
-        let &(first, base) = self.steps.get(step.checked_sub(1)?)?;
-        Some(first + v.0.checked_sub(base)?)
+        let &(_, offset) = self.steps.get(step.checked_sub(1)?)?;
+        Some(v.0.wrapping_add(offset))
+    }
+
+    /// The schema of each real step, step `id` at index `id - 1`.
+    #[inline]
+    pub fn steps(&self) -> Steps<'_> {
+        Steps(&self.steps)
     }
 
     /// The class of a step variable.
     #[inline]
     pub fn class(&self, v: Variable, step: usize) -> ClassId {
-        let mut c = self.class_of[self.slot(v, step).expect("a variable of a plan step") as usize];
-        while let Some(next) = self.classes[c as usize].forward {
-            c = next;
-        }
+        // `merge` keeps every slot on its class's representative.
+        let c = self.class_of[self.slot(v, step).expect("a variable of a plan step") as usize];
+        debug_assert!(self.classes[c as usize].forward().is_none());
         c
     }
 
@@ -146,7 +275,7 @@ impl LBindings {
             Term::Object(o) => Resolved::Object(o),
             Term::Variable(v) => {
                 let c = self.class(v, step);
-                match self.classes[c as usize].constant {
+                match self.classes[c as usize].constant() {
                     Some(o) => Resolved::Object(o),
                     None => Resolved::Class(c),
                 }
@@ -178,7 +307,7 @@ impl LBindings {
 
     /// The class a class id was merged into (itself when not merged).
     pub fn representative(&self, mut c: ClassId) -> ClassId {
-        while let Some(next) = self.classes[c as usize].forward {
+        while let Some(next) = self.classes[c as usize].forward() {
             c = next;
         }
         c
@@ -186,16 +315,16 @@ impl LBindings {
 
     /// The object a class (or the class it merged into) is bound to.
     pub fn value(&self, mut c: ClassId) -> Option<Object> {
-        while let Some(next) = self.classes[c as usize].forward {
+        while let Some(next) = self.classes[c as usize].forward() {
             c = next;
         }
-        self.classes[c as usize].constant
+        self.classes[c as usize].constant()
     }
 
     /// Unbound classes in creation order.
     pub fn unbound_classes(&self) -> impl Iterator<Item = ClassId> + '_ {
         self.classes.iter().enumerate().filter_map(|(i, c)| {
-            (c.constant.is_none() && c.forward.is_none()).then_some(i as ClassId)
+            (c.constant().is_none() && c.forward().is_none()).then_some(i as ClassId)
         })
     }
 
@@ -279,18 +408,18 @@ impl LBindings {
 
     /// Binds an unbound class, removing the object from its distinct classes.
     fn assign(&mut self, c: ClassId, o: Object) -> bool {
-        if let Some(existing) = self.classes[c as usize].constant {
+        if let Some(existing) = self.classes[c as usize].constant() {
             return existing == o;
         }
         if !self.classes[c as usize].domain.contains(o) {
             return false;
         }
         let class = self.class_mut(c);
-        class.constant = Some(o);
+        class.set_constant(Some(o));
         class.domain = std::iter::once(o).collect();
         let distinct = class.distinct.as_slice().to_vec();
         for d in distinct {
-            if self.classes[d as usize].constant == Some(o) {
+            if self.classes[d as usize].constant() == Some(o) {
                 return false;
             }
             if self.classes[d as usize].domain.contains(o) {
@@ -306,7 +435,7 @@ impl LBindings {
     /// After a domain shrank: empty fails, one object binds.
     fn settle(&mut self, c: ClassId) -> bool {
         let class = &self.classes[c as usize];
-        if class.constant.is_some() {
+        if class.constant().is_some() {
             return !class.domain.is_empty();
         }
         match class.domain.single() {
@@ -328,13 +457,13 @@ impl LBindings {
         let (keep, gone) = (x.min(y), x.max(y));
         let gone_class = (*self.classes[gone as usize]).clone();
         let kept = &self.classes[keep as usize];
-        if let (Some(a), Some(b)) = (kept.constant, gone_class.constant) {
+        if let (Some(a), Some(b)) = (kept.constant(), gone_class.constant()) {
             if a != b {
                 return false;
             }
         }
         let narrows = !kept.domain.is_subset(&gone_class.domain);
-        let gains_constant = kept.constant.is_none() && gone_class.constant.is_some();
+        let gains_constant = kept.constant().is_none() && gone_class.constant().is_some();
         let gains_distinct = !gone_class.distinct.as_slice().is_empty();
         for &d in gone_class.distinct.as_slice() {
             let dc = self.class_mut(d);
@@ -351,22 +480,33 @@ impl LBindings {
                     k.distinct.push(d);
                 }
             }
-            if k.constant.is_none() {
-                k.constant = gone_class.constant;
+            if k.constant().is_none() {
+                k.set_constant(gone_class.constant());
             }
         } else {
             self.touch(keep);
         }
         {
             let g = self.class_mut(gone);
-            g.forward = Some(keep);
+            g.forward = Opt32::of(Some(keep));
             g.distinct.clear();
         }
-        match self.classes[keep as usize].constant {
+        // Slots stay on representatives, so `class` needs no forwarding.
+        let moved: Vec<usize> = self
+            .class_of
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| **c == gone)
+            .map(|(i, _)| i)
+            .collect();
+        for i in moved {
+            *self.class_of.get_mut(i) = keep;
+        }
+        match self.classes[keep as usize].constant() {
             // Re-assert the constant against what the merge brought in.
             Some(o) if gains_constant || gains_distinct => {
                 let k = self.class_mut(keep);
-                k.constant = None;
+                k.set_constant(None);
                 k.domain = std::iter::once(o).collect();
                 self.assign(keep, o)
             }
@@ -387,8 +527,8 @@ mod tests {
 
     fn two_steps() -> LBindings {
         let mut b = LBindings::default();
-        b.add_step(0, [set(&[0, 1, 2]), set(&[0, 1, 2])]);
-        b.add_step(0, [set(&[0, 1, 2]), set(&[0, 1])]);
+        b.add_step(0, 0, [set(&[0, 1, 2]), set(&[0, 1, 2])]);
+        b.add_step(0, 0, [set(&[0, 1, 2]), set(&[0, 1])]);
         b
     }
 
@@ -431,7 +571,7 @@ mod size_tests {
     #[test]
     fn classes_stay_small() {
         assert!(
-            std::mem::size_of::<super::Class>() <= 64,
+            std::mem::size_of::<super::Class>() <= 40,
             "{}",
             std::mem::size_of::<super::Class>()
         );

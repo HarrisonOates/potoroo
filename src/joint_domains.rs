@@ -688,6 +688,7 @@ fn run(
                 } else {
                     inherited_factored
                 };
+            #[allow(clippy::needless_range_loop)]
             for part in 0..if factored { factors.parts.len() } else { 1 } {
                 let projected_terms;
                 let (table, terms, positions, key) = if factored {

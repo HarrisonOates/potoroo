@@ -33,6 +33,13 @@ fn sum(n: i32, m: i32) -> i32 {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Planning graphs built on this thread (tests check that lifted FDR's
+    /// lifted lanes build none).
+    pub static BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /* ====================================================================== */
 /* HeuristicValue */
 
@@ -257,6 +264,8 @@ impl PlanningGraph {
         init_action: &Rc<StepAction>,
         actions: &[Rc<StepAction>],
     ) -> PlanningGraph {
+        #[cfg(test)]
+        BUILDS.with(|c| c.set(c.get() + 1));
         let mut pg = PlanningGraph {
             atom_values: FastMap::default(),
             negation_values: FastMap::default(),
@@ -445,6 +454,8 @@ impl PlanningGraph {
         task_costs: bool,
         include_relaxed_plan: bool,
     ) -> PlanningGraph {
+        #[cfg(test)]
+        BUILDS.with(|c| c.set(c.get() + 1));
         let mut pg = PlanningGraph {
             atom_values: FastMap::default(),
             negation_values: FastMap::default(),

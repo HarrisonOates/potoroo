@@ -380,8 +380,6 @@ checksum = "88904434abc2901f197fe8cc55f0445e7ded921dba5911dad2e2b39b48e663c4"
 [[package]]
 name = "microlp"
 version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "458ed987196f802dc47c69d4c5afcd19002d6c1c5f8f75c76d129bcf2425057a"
 dependencies = [
  "log",
  "sprs",
@@ -517,6 +515,7 @@ dependencies = [
  "assert_cmd",
  "clap",
  "good_lp",
+ "microlp",
  "pddl",
  "thiserror",
 ]

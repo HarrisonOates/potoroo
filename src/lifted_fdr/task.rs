@@ -169,7 +169,7 @@ impl LiftedTask {
             var_types: Vec::new(),
             unsolvable: false,
         };
-        task.choose_cover(domain, &invariants, &fluent, &negated);
+        task.choose_cover(domain, problem, &invariants, &fluent, &negated);
         for (index, action) in domain.actions.iter().enumerate() {
             // One schema per disjunct of the precondition's DNF.
             let branches = dnf(&action.precondition).ok_or_else(|| {
@@ -208,10 +208,12 @@ impl LiftedTask {
 
     /// Greedy cover, largest groups first: each fluent predicate belongs to at
     /// most one variable. Groups with constant slots, a predicate repeated in
-    /// a group, or a negated predicate in a multi-valued position are skipped.
+    /// a group, a part repeating an invariant parameter, or a negated predicate
+    /// in a multi-valued position are skipped.
     fn choose_cover(
         &mut self,
         domain: &Domain,
+        problem: &Problem,
         invariants: &[Invariant],
         fluent: &HashSet<Predicate>,
         negated: &HashSet<Predicate>,
@@ -220,6 +222,34 @@ impl LiftedTask {
         // Largest first; among equals, fewer invariant parameters (fewer,
         // larger variables), then synthesis order.
         groups.sort_by_key(|g| (std::cmp::Reverse(g.parts.len()), g.arity));
+        // `POTOROO_LFDR_COVER_GROUND=1`: largest by ground values per
+        // instance, as Fast Downward's translator ranks groups (stable, so
+        // ties keep the order above).
+        if std::env::var("POTOROO_LFDR_COVER_GROUND").is_ok_and(|v| v == "1") {
+            let mut counts: HashMap<Type, usize> = HashMap::new();
+            let mut values = |g: &Invariant| -> usize {
+                g.parts
+                    .iter()
+                    .map(|part| {
+                        let types = domain.predicates.parameters(part.predicate);
+                        part.slots
+                            .iter()
+                            .zip(types)
+                            .filter(|(slot, _)| matches!(slot, ISlot::Counted))
+                            .map(|(_, ty)| {
+                                *counts
+                                    .entry(*ty)
+                                    .or_insert_with(|| objects_of(domain, problem, *ty).len())
+                            })
+                            .fold(1usize, |a, b| a.saturating_mul(b))
+                    })
+                    .fold(0usize, |a, b| a.saturating_add(b))
+            };
+            let keyed: Vec<usize> = groups.iter().map(|g| values(g)).collect();
+            let mut order: Vec<usize> = (0..groups.len()).collect();
+            order.sort_by_key(|&i| std::cmp::Reverse(keyed[i]));
+            groups = order.into_iter().map(|i| groups[i]).collect();
+        }
         for group in groups {
             let predicates: Vec<Predicate> = group.parts.iter().map(|p| p.predicate).collect();
             let mut distinct = predicates.clone();
@@ -231,6 +261,23 @@ impl LiftedTask {
                     .any(|p| self.covered.contains_key(p) || !fluent.contains(p))
                 || predicates.iter().any(|p| negated.contains(p))
             {
+                continue;
+            }
+            // A part naming one invariant parameter at two positions covers
+            // only the atoms equal there: `e(x, x)` is not a value for
+            // `e(u, v)`, and folding the predicate in would conflate them.
+            let repeats = group.parts.iter().any(|part| {
+                let params: Vec<usize> = part
+                    .slots
+                    .iter()
+                    .filter_map(|slot| match slot {
+                        ISlot::Param(index) => Some(*index),
+                        _ => None,
+                    })
+                    .collect();
+                (1..params.len()).any(|i| params[..i].contains(&params[i]))
+            });
+            if repeats {
                 continue;
             }
             let var = self.vars.len() as u32;

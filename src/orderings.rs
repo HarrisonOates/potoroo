@@ -53,51 +53,83 @@ impl Ordering {
 /// the sharing with the parent plan).
 #[derive(Debug, Clone, Default)]
 struct Row {
-    words: Vec<u64>,
+    /// Words 0 and 1 (steps 1 to 128), inline: most plans need no more, and a
+    /// row is then one allocation (its `Rc`) instead of two.
+    inline: [u64; 2],
+    /// Words from 2 on, grown lazily.
+    spill: Vec<u64>,
 }
 
 impl Row {
     #[inline]
-    fn get(&self, i: usize) -> bool {
-        match self.words.get(i >> 6) {
-            Some(w) => (w >> (i & 63)) & 1 != 0,
-            None => false,
+    fn word(&self, k: usize) -> u64 {
+        if k < 2 {
+            self.inline[k]
+        } else {
+            self.spill.get(k - 2).copied().unwrap_or(0)
         }
     }
 
     #[inline]
-    fn set(&mut self, i: usize) {
-        let w = i >> 6;
-        if w >= self.words.len() {
-            self.words.resize(w + 1, 0);
+    fn word_mut(&mut self, k: usize) -> &mut u64 {
+        if k < 2 {
+            &mut self.inline[k]
+        } else {
+            if k - 2 >= self.spill.len() {
+                self.spill.resize(k - 1, 0);
+            }
+            &mut self.spill[k - 2]
         }
-        self.words[w] |= 1u64 << (i & 63);
+    }
+
+    /// Number of words that may be nonzero.
+    #[inline]
+    fn len(&self) -> usize {
+        2 + self.spill.len()
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> bool {
+        (self.word(i >> 6) >> (i & 63)) & 1 != 0
+    }
+
+    #[inline]
+    fn set(&mut self, i: usize) {
+        *self.word_mut(i >> 6) |= 1u64 << (i & 63);
     }
 
     /// True iff every bit of `other` is already set here, so an `or_with` would
     /// be a no-op. Checked before `Rc::make_mut` so untouched rows stay shared.
     #[inline]
     fn contains_all(&self, other: &Row) -> bool {
-        for (k, &ow) in other.words.iter().enumerate() {
-            if ow == 0 {
-                continue;
-            }
-            match self.words.get(k) {
-                Some(&sw) if sw & ow == ow => {}
-                _ => return false,
-            }
-        }
-        true
+        (0..other.len()).all(|k| {
+            let ow = other.word(k);
+            self.word(k) & ow == ow
+        })
     }
 
     #[inline]
     fn or_with(&mut self, other: &Row) {
-        if other.words.len() > self.words.len() {
-            self.words.resize(other.words.len(), 0);
+        self.inline[0] |= other.inline[0];
+        self.inline[1] |= other.inline[1];
+        for (k, &ow) in other.spill.iter().enumerate() {
+            if ow != 0 {
+                *self.word_mut(k + 2) |= ow;
+            }
         }
-        for (sw, &ow) in self.words.iter_mut().zip(other.words.iter()) {
-            *sw |= ow;
-        }
+    }
+
+    /// Number of set bits.
+    fn count(&self) -> usize {
+        (0..self.len())
+            .map(|k| self.word(k).count_ones() as usize)
+            .sum()
+    }
+
+    /// Whether no bit is set.
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        (0..self.len()).all(|k| self.word(k) == 0)
     }
 }
 
@@ -202,13 +234,72 @@ pub struct BinaryOrderings {
     /// Highest real step id seen (0 means only init/goal). Real steps are
     /// `1..=high_id`.
     high_id: usize,
-    /// Per-step successor rows; there are `high_id` entries.
+    /// Per-step successor rows; there are `high_id` entries. Unused while
+    /// `dense` holds the closure.
     succ: RowTable,
+    /// The closure as one word per step, while there are at most 64 steps:
+    /// a refinement copies `high_id` words and allocates nothing else.
+    dense: Option<Box<[u64]>>,
 }
+
+/// Most steps the dense closure holds.
+const DENSE_STEPS: usize = 64;
 
 impl BinaryOrderings {
     pub fn new() -> Self {
-        BinaryOrderings::default()
+        BinaryOrderings {
+            dense: Some(Box::new([])),
+            ..BinaryOrderings::default()
+        }
+    }
+
+    /// Counts the closure's allocations ([`crate::lifted_fdr::memstat`]).
+    pub fn walk(&self, m: &mut crate::lifted_fdr::memstat::Mem) {
+        if let Some(words) = &self.dense {
+            m.alloc(
+                "orderings.dense",
+                words.as_ptr() as *const u8,
+                words.len() * 8,
+            );
+        }
+        let row = |m: &mut crate::lifted_fdr::memstat::Mem, r: &Rc<Row>| {
+            if m.rc("orderings.row", r) {
+                m.vec("orderings.row", &r.spill);
+            }
+        };
+        match &self.succ {
+            RowTable::Flat(rows) => {
+                m.vec("orderings.table", rows);
+                rows.iter().for_each(|r| row(m, r));
+            }
+            RowTable::Blocked(blocks) => {
+                m.vec("orderings.table", blocks);
+                for b in blocks {
+                    if m.rc("orderings.table", b) {
+                        m.vec("orderings.table", b);
+                        b.iter().for_each(|r| row(m, r));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The closure as rows (leaving the dense form), for more than
+    /// [`DENSE_STEPS`] steps.
+    fn into_rows(mut self, new_len: usize) -> Self {
+        if let Some(words) = self.dense.take() {
+            let mut succ = RowTable::default().expanded(words.len());
+            for (k, &w) in words.iter().enumerate() {
+                if w != 0 {
+                    let mut row = Row::default();
+                    row.inline[0] = w;
+                    succ[k] = Rc::new(row);
+                }
+            }
+            self.succ = succ;
+        }
+        self.succ = self.succ.expanded(new_len);
+        self
     }
 
     /// Returns true iff real step `id1` is ordered before real step `id2`.
@@ -218,6 +309,12 @@ impl BinaryOrderings {
     fn ordered_before(&self, id1: usize, id2: usize) -> bool {
         if id1 == id2 {
             return false;
+        }
+        if let Some(words) = &self.dense {
+            return match words.get(id1 - 1) {
+                Some(w) => id2 <= DENSE_STEPS && (w >> (id2 - 1)) & 1 != 0,
+                None => false,
+            };
         }
         match self.succ.get(id1 - 1) {
             Some(row) => row.get(id2 - 1),
@@ -292,9 +389,24 @@ impl BinaryOrderings {
     ) -> Option<Rc<BinaryOrderings>> {
         if new_step_id != 0 && new_step_id != GOAL_ID {
             let mut orderings = if new_step_id > self.high_id {
-                BinaryOrderings {
-                    high_id: new_step_id,
-                    succ: self.succ.expanded(new_step_id),
+                match &self.dense {
+                    Some(words) if new_step_id <= DENSE_STEPS => {
+                        // Exactly sized: queued plans keep these words.
+                        let mut words_next = Vec::with_capacity(new_step_id);
+                        words_next.extend_from_slice(words);
+                        words_next.resize(new_step_id, 0);
+                        let words = words_next.into_boxed_slice();
+                        BinaryOrderings {
+                            high_id: new_step_id,
+                            succ: RowTable::default(),
+                            dense: Some(words),
+                        }
+                    }
+                    _ => {
+                        let mut next = (**self).clone().into_rows(new_step_id);
+                        next.high_id = new_step_id;
+                        next
+                    }
                 }
             } else {
                 (**self).clone()
@@ -313,6 +425,10 @@ impl BinaryOrderings {
     #[cfg(test)]
     fn set_before(&mut self, id1: usize, id2: usize) {
         if id1 != id2 {
+            if let Some(words) = &mut self.dense {
+                words[id1 - 1] |= 1u64 << (id2 - 1);
+                return;
+            }
             Rc::make_mut(&mut self.succ[id1 - 1]).set(id2 - 1);
         }
     }
@@ -334,6 +450,16 @@ impl BinaryOrderings {
             return;
         }
 
+        if let Some(words) = &mut self.dense {
+            let gained = words[j - 1] | (1u64 << (j - 1));
+            let before_i = |w: u64| (w >> (i - 1)) & 1 != 0;
+            for k in 1..=n {
+                if k == i || before_i(words[k - 1]) {
+                    words[k - 1] |= gained;
+                }
+            }
+            return;
+        }
         // Successors gained by everything at or before `i`: {j} + succ(j).
         let mut gained = (*self.succ[j - 1]).clone();
         gained.set(j - 1);
@@ -360,13 +486,10 @@ impl BinaryOrderings {
         // gives a topological order without recursion on the plan's depth.
         let mut order: Vec<_> = (1..=self.high_id).collect();
         order.sort_by_cached_key(|&id| {
-            std::cmp::Reverse(
-                self.succ[id - 1]
-                    .words
-                    .iter()
-                    .map(|w| w.count_ones() as usize)
-                    .sum::<usize>(),
-            )
+            std::cmp::Reverse(match &self.dense {
+                Some(words) => words[id - 1].count_ones() as usize,
+                None => self.succ[id - 1].count(),
+            })
         });
         let mut distances = vec![1.0f32; self.high_id];
         let mut max_dist = 0.0f32;
@@ -542,9 +665,10 @@ mod tests {
     fn set_before_and_rows_grow_lazily() {
         let mut orderings = BinaryOrderings::new();
         orderings.high_id = 3;
+        orderings.dense = None;
         orderings.succ = orderings.succ.expanded(3);
         // An untouched row holds no words at all.
-        assert!(orderings.succ[0].words.is_empty());
+        assert!(orderings.succ[0].is_empty());
         assert!(!orderings.ordered_before(1, 3));
         orderings.set_before(1, 3);
         assert!(orderings.ordered_before(1, 3));
@@ -576,6 +700,59 @@ mod tests {
         assert!(!Rc::ptr_eq(&before[1], &after[1]));
         assert!(parent.get(2 * ROW_BLOCK_SIZE + 1).is_none());
         assert!(child.get(2 * ROW_BLOCK_SIZE + 1).is_some());
+    }
+
+    /// Steps added one at a time past the dense limit, with random orderings
+    /// throughout: the switch from the dense closure to rows keeps every
+    /// ordering.
+    #[test]
+    fn closure_survives_growing_past_the_dense_limit() {
+        const N: usize = 100;
+        for seed in 1..20u64 {
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut orderings = Rc::new(BinaryOrderings::new());
+            let mut reference = Reference::new(N);
+            for step in 1..=N {
+                orderings = orderings
+                    .refine_with_step(
+                        Ordering::new(step, StepTime::AtEnd, GOAL_ID, StepTime::AtStart),
+                        step,
+                    )
+                    .unwrap();
+                for _ in 0..3 {
+                    let a = (xorshift(&mut rng) as usize % step) + 1;
+                    let b = (xorshift(&mut rng) as usize % step) + 1;
+                    if a == b {
+                        continue;
+                    }
+                    let refined =
+                        orderings.refine(Ordering::new(a, StepTime::AtEnd, b, StepTime::AtStart));
+                    let mut probe = Reference {
+                        n: reference.n,
+                        before: reference.before.clone(),
+                    };
+                    assert_eq!(
+                        refined.is_some(),
+                        probe.refine(a, b),
+                        "seed {seed}: {a} < {b} at {step} steps"
+                    );
+                    if let Some(next) = refined {
+                        reference.refine(a, b);
+                        orderings = next;
+                    }
+                }
+                for x in 1..=step {
+                    for y in 1..=step {
+                        assert_eq!(
+                            orderings.ordered_before(x, y),
+                            reference.get(x, y),
+                            "seed {seed}, {step} steps"
+                        );
+                    }
+                }
+            }
+            assert!(orderings.dense.is_none());
+        }
     }
 
     #[test]
@@ -625,6 +802,7 @@ mod tests {
                 let mut orderings = BinaryOrderings {
                     high_id: n,
                     succ: RowTable::default().expanded(n),
+                    dense: None,
                 };
                 for id in 1..=n {
                     let mut row = Row::default();

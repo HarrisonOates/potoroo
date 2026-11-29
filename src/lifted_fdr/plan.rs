@@ -31,20 +31,22 @@ pub use crate::plan::{GOAL_ID, INIT_ID};
 /// No producer assignment: the link is supported by the initial state.
 pub const FROM_INIT: u16 = u16::MAX;
 
-/// Step ids are stored as `u32` (the goal as `u32::MAX`): plans hold many
-/// links, open conditions and threats in persistent chains.
+/// Step ids are stored as `u16` (the goal as `u16::MAX`): plans hold many
+/// links, open conditions and threats in persistent chains, and a threat
+/// then fits a 48-byte chain node.
 #[inline]
-fn pack(step: usize) -> u32 {
+fn pack(step: usize) -> u16 {
     if step == GOAL_ID {
-        u32::MAX
+        u16::MAX
     } else {
-        step as u32
+        assert!(step < u16::MAX as usize, "at most 65534 plan steps");
+        step as u16
     }
 }
 
 #[inline]
-fn unpack(step: u32) -> usize {
-    if step == u32::MAX {
+fn unpack(step: u16) -> usize {
+    if step == u16::MAX {
         GOAL_ID
     } else {
         step as usize
@@ -53,8 +55,8 @@ fn unpack(step: u32) -> usize {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Link {
-    producer: u32,
-    consumer: u32,
+    producer: u16,
+    consumer: u16,
     /// Condition index at the consumer (goal index for the goal step).
     pub cond: u16,
     /// Producer assignment index, or [`FROM_INIT`].
@@ -84,7 +86,7 @@ impl Link {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Open {
-    consumer: u32,
+    consumer: u16,
     pub cond: u16,
 }
 
@@ -104,7 +106,7 @@ impl Open {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Threat {
-    step: u32,
+    step: u16,
     pub assign: u16,
     pub link: Link,
 }
@@ -194,10 +196,9 @@ pub type Children = Vec<(Choice, Plan)>;
 
 #[derive(Debug, Clone)]
 pub struct Plan {
-    /// Schema of real step `id` at index `id - 1`.
-    pub steps: super::pvec::PVec<u32>,
     pub links: Option<Rc<Chain<Link>>>,
-    pub opens: Option<Rc<Chain<Open>>>,
+    /// Newest first.
+    pub opens: super::seq::Seq<Open>,
     pub threats: Option<Rc<Chain<Threat>>>,
     pub orderings: Rc<BinaryOrderings>,
     pub bindings: LBindings,
@@ -231,7 +232,7 @@ impl Table {
         self.set.contains(row)
     }
 
-    fn with(&self, position: usize, object: Object) -> &[u32] {
+    pub(super) fn with(&self, position: usize, object: Object) -> &[u32] {
         self.by_position
             .get(&(position, object))
             .map_or(&[], |v| v.as_slice())
@@ -324,6 +325,28 @@ impl StaticIndex {
     }
 }
 
+/// A term of a new step's assignment: an object, or a global variable
+/// ranging over its type.
+#[derive(Clone, Copy)]
+enum NewSide {
+    Object(Object),
+    Var(u32),
+}
+
+/// A schema assignment as a new step would add it.
+struct NewWriter {
+    inv: Vec<NewSide>,
+    args: Vec<NewSide>,
+}
+
+/// A term of an existing step resolved in a plan's bindings: an object, or
+/// its class's domain.
+#[derive(Clone, Copy)]
+enum PlanSide<'b> {
+    Object(Object),
+    Domain(&'b ObjSet),
+}
+
 /// What refinement needs from the task.
 pub struct Ctx<'a> {
     pub task: &'a LiftedTask,
@@ -334,16 +357,29 @@ pub struct Ctx<'a> {
     /// Initial values by variable.
     pub init_by_var: HashMap<u32, Vec<(Vec<Object>, LValue)>>,
     /// Initial facts per (variable, part) as rows `inv ++ counted args`.
-    pub init_rows: HashMap<(u32, u16), Table>,
+    pub init_rows: crate::fasthash::FastMap<(u32, u16), Table>,
     /// Static relations by predicate.
-    pub static_tables: HashMap<Predicate, Table>,
+    pub static_tables: crate::fasthash::FastMap<Predicate, Table>,
+    /// Instances with an initial value (the keys of the task's `init`), by
+    /// variable.
+    init_instances: crate::fasthash::FastMap<u32, crate::fasthash::FastSet<Vec<Object>>>,
     /// Number of objects (ids are contiguous from 0).
     pub num_objects: usize,
-    /// Objects of each type, as bitsets.
-    type_sets: std::cell::RefCell<HashMap<Type, ObjSet>>,
+    /// Objects of each global variable's type, as bitsets.
+    var_sets: Vec<ObjSet>,
+    /// Assignments as a new step would add them, by variable (index) and
+    /// then value part (`None` for `none`), for counting new-step
+    /// refinements without unifiers.
+    new_writers: Vec<Vec<(Option<u16>, Vec<NewWriter>)>>,
     /// Interchangeable objects (Fox & Long), for breaking value symmetry in
     /// binding flaws; `None` disables it.
     pub symmetries: Option<Rc<crate::symmetry::ObjectSymmetries>>,
+    /// Positive threats (SNLP, McAllester & Rosenblitt 1991): a link's
+    /// producer must be the last writer of its instance before the consumer,
+    /// so a step that may write the instance in between threatens the link
+    /// whatever value it writes, and agreement is no resolution. Sibling
+    /// plans then have disjoint completions. `POTOROO_LFDR_POSITIVE=1`.
+    pub positive: bool,
 }
 
 impl<'a> Ctx<'a> {
@@ -366,7 +402,7 @@ impl<'a> Ctx<'a> {
                 .or_default()
                 .push((inv.clone(), value.clone()));
         }
-        let mut init_rows: HashMap<(u32, u16), Table> = HashMap::new();
+        let mut init_rows: crate::fasthash::FastMap<(u32, u16), Table> = Default::default();
         for (var, entries) in &init_by_var {
             for (inv, value) in entries {
                 if let LValue::Part { part, args } = value {
@@ -376,7 +412,7 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
-        let mut static_tables: HashMap<Predicate, Table> = HashMap::new();
+        let mut static_tables: crate::fasthash::FastMap<Predicate, Table> = Default::default();
         let mut statics: Vec<&Atom> = task.static_atoms.iter().collect();
         statics.sort_by(|a, b| (a.predicate.0, &a.terms).cmp(&(b.predicate.0, &b.terms)));
         for atom in statics {
@@ -385,15 +421,61 @@ impl<'a> Ctx<'a> {
                 .or_default()
                 .push(atom.terms.iter().map(|t| t.as_object()).collect());
         }
+        let mut by_type: HashMap<Type, ObjSet> = HashMap::new();
+        let var_sets: Vec<ObjSet> = task
+            .var_types
+            .iter()
+            .map(|ty| {
+                by_type
+                    .entry(*ty)
+                    .or_insert_with(|| types.compatible_objects(*ty).into_iter().collect())
+                    .clone()
+            })
+            .collect();
+        let side = |t: &Term| match t {
+            Term::Object(o) => NewSide::Object(*o),
+            Term::Variable(v) => NewSide::Var(v.0),
+        };
+        let num_vars = writers.keys().map(|v| *v as usize + 1).max().unwrap_or(0);
+        let mut new_writers: Vec<Vec<(Option<u16>, Vec<NewWriter>)>> =
+            (0..num_vars).map(|_| Vec::new()).collect();
+        for (var, list) in &writers {
+            let by_part = &mut new_writers[*var as usize];
+            for &(s, a) in list {
+                let fact = &task.schemas[s as usize].assigns[a as usize].fact;
+                let (part, args) = match &fact.value {
+                    LValue::None => (None, Vec::new()),
+                    LValue::Part { part, args } => (Some(*part), args.iter().map(side).collect()),
+                };
+                let writer = NewWriter {
+                    inv: fact.inv.iter().map(side).collect(),
+                    args,
+                };
+                match by_part.iter_mut().find(|(p, _)| *p == part) {
+                    Some((_, ws)) => ws.push(writer),
+                    None => by_part.push((part, vec![writer])),
+                }
+            }
+        }
+        let mut init_instances: crate::fasthash::FastMap<
+            u32,
+            crate::fasthash::FastSet<Vec<Object>>,
+        > = Default::default();
+        for (var, inv) in task.init.keys() {
+            init_instances.entry(*var).or_default().insert(inv.clone());
+        }
         Ctx {
             task,
             types,
+            init_instances,
             init_rows,
             static_tables,
-            type_sets: Default::default(),
+            var_sets,
+            new_writers,
             num_objects: types.constants.owned_objects().count()
                 + types.objects.owned_objects().count(),
             symmetries: None,
+            positive: std::env::var("POTOROO_LFDR_POSITIVE").is_ok_and(|v| v == "1"),
             statics: StaticIndex::new(&task.static_atoms),
             writers,
             init_by_var,
@@ -402,24 +484,25 @@ impl<'a> Ctx<'a> {
 
     /// The objects of a global variable's type.
     pub fn type_set(&self, var: Variable) -> ObjSet {
-        let ty = self.task.var_types[var.0 as usize];
-        self.type_sets
-            .borrow_mut()
-            .entry(ty)
-            .or_insert_with(|| self.types.compatible_objects(ty).into_iter().collect())
-            .clone()
+        self.var_sets[var.0 as usize].clone()
     }
 
-    /// Adds a step of `schema` to the plan's bindings.
-    fn add_step_bindings(&self, bindings: &mut LBindings, schema: &super::task::LSchema) {
+    /// Adds a step of `schema` (index `schema_index`) to the plan's bindings.
+    fn add_step_bindings(
+        &self,
+        bindings: &mut LBindings,
+        schema_index: u32,
+        schema: &super::task::LSchema,
+    ) {
         bindings.add_step(
+            schema_index,
             schema.var_base,
             (0..schema.var_count).map(|i| self.type_set(Variable(schema.var_base + i))),
         );
     }
 
     pub fn schema_of(&self, plan: &Plan, step: usize) -> &super::task::LSchema {
-        &self.task.schemas[plan.steps[step - 1] as usize]
+        &self.task.schemas[plan.bindings.steps()[step - 1] as usize]
     }
 
     /// The condition a link or open condition protects.
@@ -439,6 +522,48 @@ impl<'a> Ctx<'a> {
 /// Adds scoped (in)equalities, or `None` if inconsistent.
 fn constrain(_ctx: &Ctx, bindings: &LBindings, constraints: &[Constraint]) -> Option<LBindings> {
     bindings.add(constraints)
+}
+
+/// Whether `constraints` are consistent with `bindings`: as
+/// `constrain(..).is_some()`, but settled without copying the bindings when
+/// one constraint is already impossible (more constraints only narrow, merge
+/// and separate classes, so it stays impossible) or every one already holds.
+///
+/// It is also settled when exactly one constraint does not already hold and
+/// it is an equality, possible on its own, over classes with no
+/// distinctness: merging such classes, or binding such a class to an object
+/// of its domain, cannot fail.
+fn consistent(bindings: &LBindings, constraints: &[Constraint]) -> bool {
+    let mut pending = 0usize;
+    let mut free = true;
+    let undistinguished = |r: Resolved| match r {
+        Resolved::Object(_) => true,
+        Resolved::Class(k) => bindings.distinct(k).is_empty(),
+    };
+    for &(l, ls, r, rs, equal) in constraints {
+        if equal {
+            if !bindings.terms_can_equal(l, ls, r, rs) {
+                return false;
+            }
+            if !bindings.terms_equal(l, ls, r, rs) {
+                pending += 1;
+                free = free
+                    && undistinguished(bindings.resolve(l, ls))
+                    && undistinguished(bindings.resolve(r, rs));
+            }
+        } else {
+            match (bindings.resolve(l, ls), bindings.resolve(r, rs)) {
+                (Resolved::Object(a), Resolved::Object(b)) if a == b => return false,
+                (Resolved::Class(a), Resolved::Class(b)) if a == b => return false,
+                (Resolved::Object(_), Resolved::Object(_)) => {}
+                _ => {
+                    pending += 1;
+                    free = false;
+                }
+            }
+        }
+    }
+    pending == 0 || (pending == 1 && free) || bindings.add(constraints).is_some()
 }
 
 /// Equalities unifying two facts' instances and values, or `None` when their
@@ -464,10 +589,11 @@ fn unifier(f: &LFact, fs: usize, g: &LFact, gs: usize, out: &mut Vec<Constraint>
 
 impl Plan {
     pub fn initial(ctx: &Ctx) -> Option<Plan> {
-        let mut opens = None;
-        for i in (0..ctx.task.goal.len()).rev() {
-            opens = chain::cons(Open::new(GOAL_ID, i as u16), opens);
-        }
+        let mut opens = super::seq::Seq::default();
+        let goals: Vec<Open> = (0..ctx.task.goal.len())
+            .map(|i| Open::new(GOAL_ID, i as u16))
+            .collect();
+        opens.prepend(&goals);
         let mut bindings = LBindings::default();
         let goal_constraints: Vec<Constraint> = ctx
             .task
@@ -483,7 +609,6 @@ impl Plan {
             .collect();
         bindings = constrain(ctx, &bindings, &goal_constraints)?;
         Some(Plan {
-            steps: Default::default(),
             links: None,
             num_opens: ctx.task.goal.len(),
             opens,
@@ -495,8 +620,28 @@ impl Plan {
         })
     }
 
+    /// Counts the plan's allocations beyond the struct itself
+    /// ([`super::memstat`]).
+    pub fn walk(&self, m: &mut super::memstat::Mem) {
+        fn chain<T>(m: &mut super::memstat::Mem, kind: &'static str, mut c: &Option<Rc<Chain<T>>>) {
+            while let Some(n) = c {
+                if !m.rc(kind, n) {
+                    break;
+                }
+                c = &n.tail;
+            }
+        }
+        chain(m, "plan.links", &self.links);
+        self.opens.walk(m, "plan.opens");
+        chain(m, "plan.threats", &self.threats);
+        if m.rc("orderings", &self.orderings) {
+            self.orderings.walk(m);
+        }
+        self.bindings.walk(m);
+    }
+
     pub fn num_steps(&self) -> usize {
-        self.steps.len()
+        self.bindings.steps().len()
     }
 
     pub fn complete(&self) -> bool {
@@ -505,7 +650,7 @@ impl Plan {
 
     fn without_open(&self, open: Open) -> Plan {
         let mut plan = self.clone();
-        plan.opens = chain::remove(&self.opens, &open);
+        plan.opens = self.opens.remove(&open);
         plan.num_opens -= 1;
         plan
     }
@@ -556,6 +701,9 @@ pub fn threatens(ctx: &Ctx, plan: &Plan, w: usize, assign: u16, link: &Link) -> 
         .all(|(t, u)| b.terms_can_equal(*u, w, *t, c))
     {
         return false;
+    }
+    if ctx.positive {
+        return true;
     }
     match (&f.value, &g.value) {
         (LValue::None, LValue::None) => false,
@@ -728,18 +876,33 @@ fn finish_link(
 /// With `only`, just the child that choice names (for rebuilding a queued
 /// child).
 pub fn refine_open(ctx: &Ctx, plan: &Plan, open: Open, only: Option<Choice>) -> Children {
+    refine_open_with(ctx, plan, open, only, true)
+}
+
+/// As [`refine_open`]; without `new_steps`, only links from existing steps
+/// and the initial state (for the zero-step check).
+pub fn refine_open_with(
+    ctx: &Ctx,
+    plan: &Plan,
+    open: Open,
+    only: Option<Choice>,
+    new_steps: bool,
+) -> Children {
     let base = plan.without_open(open);
     let fact = ctx.condition(plan, open.consumer(), open.cond).clone();
     let c = open.consumer();
     let mut out = Vec::new();
     let mut cs = Vec::new();
     // New steps.
-    for &(schema_index, a) in ctx
-        .writers
-        .get(&fact.var)
-        .map(|v| v.as_slice())
-        .unwrap_or(&[])
-    {
+    let writers = if new_steps {
+        ctx.writers
+            .get(&fact.var)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    } else {
+        &[]
+    };
+    for &(schema_index, a) in writers {
         let key = Choice::NewStep {
             schema: schema_index,
             assign: a,
@@ -772,19 +935,19 @@ pub fn refine_open(ctx: &Ctx, plan: &Plan, open: Open, only: Option<Choice>) -> 
             continue;
         };
         let mut with_step = base.bindings.clone();
-        ctx.add_step_bindings(&mut with_step, schema);
+        ctx.add_step_bindings(&mut with_step, schema_index, schema);
         let Some(bindings) = constrain(ctx, &with_step, &cs) else {
             continue;
         };
         let mut child = base.clone();
-        child.steps.push(schema_index);
         child.orderings = orderings;
         child.bindings = bindings;
         child.cost += schema.cost;
-        for k in (0..schema.conditions.len()).rev() {
-            child.opens = chain::cons(Open::new(n, k as u16), child.opens.take());
-            child.num_opens += 1;
-        }
+        let new: Vec<Open> = (0..schema.conditions.len())
+            .map(|k| Open::new(n, k as u16))
+            .collect();
+        child.opens.prepend(&new);
+        child.num_opens += new.len();
         step_threats(ctx, &mut child, n);
         finish_link(
             ctx,
@@ -1081,6 +1244,11 @@ pub struct Witness(super::pvec::PVec<u32>);
 impl Witness {
     const NONE: u32 = u32::MAX;
 
+    /// Counts its chunks ([`super::memstat`]).
+    pub fn walk(&self, m: &mut super::memstat::Mem) {
+        self.0.walk(m, "witness", |_, _| {});
+    }
+
     pub fn get(&self, c: ClassId) -> Option<Object> {
         self.0
             .get(c as usize)
@@ -1225,19 +1393,63 @@ pub fn force_threats(ctx: &Ctx, plan: Rc<Plan>, rounds: usize) -> Option<Rc<Plan
         let mut next = current.unwrap_or_else(|| (*plan).clone());
         if !removed.is_empty() {
             let gone: std::collections::HashSet<Threat> = removed.into_iter().collect();
-            let kept: Vec<Threat> = chain::iter(&next.threats)
-                .filter(|t| !gone.contains(t))
-                .copied()
-                .collect();
-            next.num_threats = kept.len();
-            next.threats = None;
-            for t in kept.into_iter().rev() {
-                next.threats = chain::cons(t, next.threats.take());
-            }
+            // Only the prefix up to the last removed threat is copied; the
+            // rest stays shared with the parent.
+            let (kept, n) = chain::retain(&next.threats, |t| !gone.contains(t));
+            next.threats = kept;
+            next.num_threats = n;
         }
         plan = Rc::new(next);
     }
     Some(plan)
+}
+
+/// Failed-literal probing over the threats. For each remaining threat, each
+/// resolution [`refine_threat`] offers is tried and the result forced
+/// ([`force_threats`]); a resolution that forcing kills is eliminated. With
+/// none left the plan has no completion (`None`); with one left it is
+/// applied. The resolutions are disjoint and exhaustive and forcing discards
+/// no completion, so every completion of the plan is a completion of the
+/// result. Repeats while that applies a resolution, within `probes` probes.
+pub fn probe_threats(ctx: &Ctx, plan: Rc<Plan>, probes: usize, rounds: usize) -> Option<Rc<Plan>> {
+    let mut plan = plan;
+    let mut probes = probes;
+    'restart: loop {
+        let threats: Vec<Threat> = chain::iter(&plan.threats).copied().collect();
+        for t in threats {
+            if probes == 0 {
+                return Some(plan);
+            }
+            let children = refine_threat(ctx, &plan, t, None);
+            if children.len() < 2 {
+                continue;
+            }
+            let mut survivor = None;
+            let mut survivors = 0;
+            for (_, child) in children {
+                if probes == 0 {
+                    return Some(plan);
+                }
+                probes -= 1;
+                if let Some(forced) = force_threats(ctx, Rc::new(child), rounds) {
+                    survivors += 1;
+                    if survivors > 1 {
+                        break;
+                    }
+                    survivor = Some(forced);
+                }
+            }
+            match survivors {
+                0 => return None,
+                1 => {
+                    plan = survivor.expect("one survivor");
+                    continue 'restart;
+                }
+                _ => {}
+            }
+        }
+        return Some(plan);
+    }
 }
 
 /// Children resolving a threat, or the plan without it when the threat is no
@@ -1257,7 +1469,11 @@ pub fn refine_threat(ctx: &Ctx, plan: &Plan, threat: Threat, only: Option<Choice
     // Children are pushed least promising first: ties go to the newest.
     // Agreement: the same instance receives the protected value.
     let mut cs = Vec::new();
-    if wanted(Choice::Agree) && unifier(&g, w, &f, c, &mut cs) && !matches!(f.value, LValue::None) {
+    if !ctx.positive
+        && wanted(Choice::Agree)
+        && unifier(&g, w, &f, c, &mut cs)
+        && !matches!(f.value, LValue::None)
+    {
         if let Some(bindings) = constrain(ctx, &base.bindings, &cs) {
             let mut child = base.clone();
             child.bindings = bindings;
@@ -1302,48 +1518,72 @@ pub fn refine_threat(ctx: &Ctx, plan: &Plan, threat: Threat, only: Option<Choice
     out
 }
 
-/// Whether a unifier between a not-yet-added step `n` and the plan is
-/// consistent as far as types and existing domains tell: an upper bound for
-/// counting refinements without adding the step.
-fn new_step_compatible(ctx: &Ctx, plan: &Plan, cs: &[Constraint], n: usize) -> bool {
-    let side = |t: Term, step: usize| -> Option<ObjSet> {
-        match t {
-            Term::Object(o) => Some(std::iter::once(o).collect()),
-            Term::Variable(v) if step == n => Some(ctx.type_set(v)),
-            Term::Variable(_) => match plan.bindings.resolve(t, step) {
-                Resolved::Object(o) => Some(std::iter::once(o).collect()),
-                Resolved::Class(k) => Some(plan.bindings.domain(k).clone()),
-            },
-        }
-    };
-    cs.iter().all(|&(l, ls, r, rs, equal)| {
-        !equal || matches!((side(l, ls), side(r, rs)), (Some(a), Some(b)) if a.intersects(&b))
-    })
-}
+/// Most instance tuples [`count_refinements`] enumerates for a condition on
+/// `none`.
+const NONE_COUNT_LIMIT: usize = 256;
 
 /// Supporters of an open condition whose unifier is consistent, counted up to
 /// `limit`: an upper bound on its refinements, for ZLIFO selection.
 pub fn count_refinements(ctx: &Ctx, plan: &Plan, open: Open, limit: usize) -> usize {
+    count_refinements_with(ctx, plan, open, limit, true)
+}
+
+/// As [`count_refinements`]; without `new_steps`, new-step supporters are
+/// not counted.
+pub fn count_refinements_with(
+    ctx: &Ctx,
+    plan: &Plan,
+    open: Open,
+    limit: usize,
+    new_steps: bool,
+) -> usize {
     let fact = ctx.condition(plan, open.consumer(), open.cond);
     let c = open.consumer();
     let mut count = 0;
     let mut cs = Vec::new();
-    let consistent = |cs: &[Constraint]| constrain(ctx, &plan.bindings, cs).is_some();
-    let n = plan.num_steps() + 1;
-    for &(schema_index, a) in ctx
-        .writers
-        .get(&fact.var)
-        .map(|v| v.as_slice())
-        .unwrap_or(&[])
-    {
-        let schema = &ctx.task.schemas[schema_index as usize];
-        cs.clear();
-        if unifier(&schema.assigns[a as usize].fact, n, fact, c, &mut cs)
-            && new_step_compatible(ctx, plan, &cs, n)
-        {
-            count += 1;
-            if count >= limit {
-                return count;
+    let consistent = |cs: &[Constraint]| consistent(&plan.bindings, cs);
+    let part = match &fact.value {
+        LValue::None => None,
+        LValue::Part { part, .. } => Some(*part),
+    };
+    // Writers whose value kind (and part) differs from the condition's have
+    // no unifier.
+    let writers: &[NewWriter] = if new_steps {
+        ctx.new_writers
+            .get(fact.var as usize)
+            .and_then(|by_part| by_part.iter().find(|(p, _)| *p == part))
+            .map_or(&[], |(_, ws)| ws.as_slice())
+    } else {
+        &[]
+    };
+    if !writers.is_empty() {
+        // As `unifier` then `new_step_compatible` for each writer: every
+        // equality's sides must intersect. The consumer's sides are the
+        // same for every writer.
+        let b = &plan.bindings;
+        let resolve = |t: &Term| match b.resolve(*t, c) {
+            Resolved::Object(o) => PlanSide::Object(o),
+            Resolved::Class(k) => PlanSide::Domain(b.domain(k)),
+        };
+        let inv: Vec<PlanSide> = fact.inv.iter().map(resolve).collect();
+        let args: Vec<PlanSide> = match &fact.value {
+            LValue::None => Vec::new(),
+            LValue::Part { args, .. } => args.iter().map(resolve).collect(),
+        };
+        let meets = |w: &NewSide, p: &PlanSide| match (*w, *p) {
+            (NewSide::Object(a), PlanSide::Object(o)) => a == o,
+            (NewSide::Object(a), PlanSide::Domain(d)) => d.contains(a),
+            (NewSide::Var(v), PlanSide::Object(o)) => ctx.var_sets[v as usize].contains(o),
+            (NewSide::Var(v), PlanSide::Domain(d)) => ctx.var_sets[v as usize].intersects(d),
+        };
+        for writer in writers {
+            if writer.inv.iter().zip(&inv).all(|(w, p)| meets(w, p))
+                && writer.args.iter().zip(&args).all(|(w, p)| meets(w, p))
+            {
+                count += 1;
+                if count >= limit {
+                    return count;
+                }
             }
         }
     }
@@ -1373,7 +1613,49 @@ pub fn count_refinements(ctx: &Ctx, plan: &Plan, open: Open, limit: usize) -> us
             }
         }
         // Counting `none` instances needs enumeration; assume several.
-        LValue::None => count += limit,
+        // One child per instance tuple without an initial value (as
+        // `refine_open` makes them): counted when the tuples are few, else
+        // their number bounds it.
+        LValue::None => {
+            let b = &plan.bindings;
+            let domains: Vec<Vec<Object>> = fact
+                .inv
+                .iter()
+                .map(|t| match b.resolve(*t, c) {
+                    Resolved::Object(o) => vec![o],
+                    Resolved::Class(k) => b.domain(k).iter().collect(),
+                })
+                .collect();
+            let tuples = domains
+                .iter()
+                .try_fold(1usize, |acc, d| acc.checked_mul(d.len()));
+            let initial = ctx.init_instances.get(&fact.var);
+            match tuples {
+                Some(n) if n <= NONE_COUNT_LIMIT => {
+                    let mut index = vec![0usize; domains.len()];
+                    let mut tuple: Vec<Object> = Vec::with_capacity(domains.len());
+                    for _ in 0..n {
+                        tuple.clear();
+                        tuple.extend(index.iter().zip(&domains).map(|(&i, d)| d[i]));
+                        if !initial.is_some_and(|set| set.contains(tuple.as_slice())) {
+                            count += 1;
+                            if count >= limit {
+                                return count;
+                            }
+                        }
+                        for (i, d) in index.iter_mut().zip(&domains) {
+                            *i += 1;
+                            if *i < d.len() {
+                                break;
+                            }
+                            *i = 0;
+                        }
+                    }
+                }
+                Some(n) => count = count.saturating_add(n),
+                None => count = usize::MAX,
+            }
+        }
     }
     count
 }
@@ -1426,6 +1708,9 @@ pub fn definite(ctx: &Ctx, plan: &Plan, threat: &Threat) -> bool {
         .all(|(t, u)| b.terms_equal(*u, w, *t, c))
     {
         return false;
+    }
+    if ctx.positive {
+        return true;
     }
     match (&f.value, &g.value) {
         (LValue::Part { part: p, args: a }, LValue::Part { part: q, args: x }) if p == q => {
@@ -1493,7 +1778,7 @@ fn narrow(
     b: &LBindings,
     dirty: &crate::fasthash::FastSet<ClassId>,
 ) -> Option<Vec<(ClassId, ObjSet)>> {
-    use crate::fasthash::{FastMap, FastSet};
+    use crate::fasthash::FastMap;
     // Constraint specifications, borrowed: a static atom of a step or an
     // initial-state link (its variable's instance and value arguments).
     struct Spec<'t> {
@@ -1528,51 +1813,76 @@ fn narrow(
             });
         }
     }
-    let terms_of = |spec: &Spec| -> Vec<Resolved> {
+    // Each spec's variable classes, resolved once: `classes[offsets[i]..
+    // offsets[i + 1]]` in term order.
+    let mut classes: Vec<ClassId> = Vec::new();
+    let mut offsets: Vec<u32> = Vec::with_capacity(specs.len() + 1);
+    offsets.push(0);
+    for spec in &specs {
+        for t in spec.inv.iter().chain(spec.args) {
+            if let Term::Variable(v) = t {
+                classes.push(b.class(*v, spec.step));
+            }
+        }
+        offsets.push(classes.len() as u32);
+    }
+    let classes_of = |index: usize| &classes[offsets[index] as usize..offsets[index + 1] as usize];
+    let terms_of = |index: usize| -> Vec<Resolved> {
+        let spec = &specs[index];
+        let mut cs = classes_of(index).iter();
         spec.inv
             .iter()
             .chain(spec.args)
-            .map(|t| b.resolve(*t, spec.step))
+            .map(|t| match t {
+                Term::Object(o) => Resolved::Object(*o),
+                Term::Variable(_) => {
+                    let c = *cs.next().expect("a class per variable");
+                    match b.value(c) {
+                        Some(o) => Resolved::Object(o),
+                        None => Resolved::Class(c),
+                    }
+                }
+            })
             .collect()
     };
-    let touches = |spec: &Spec, classes: &dyn Fn(ClassId) -> bool| {
-        spec.inv
-            .iter()
-            .chain(spec.args)
-            .any(|t| matches!(t, Term::Variable(v) if classes(b.class(*v, spec.step))))
-    };
+    let touches =
+        |index: usize, pred: &dyn Fn(ClassId) -> bool| classes_of(index).iter().any(|c| pred(*c));
     let object = |t: &Resolved| match t {
         Resolved::Object(o) => Some(*o),
         Resolved::Class(_) => None,
     };
     // Materialised constraints by spec index, and the worklist.
-    let mut built: FastMap<usize, Vec<Resolved>> = FastMap::default();
-    let mut queued: FastSet<usize> = FastSet::default();
+    let mut built: Vec<Option<Vec<Resolved>>> = vec![None; specs.len()];
+    let mut queued: Vec<bool> = vec![false; specs.len()];
+    let mut is_dirty: Vec<bool> = vec![false; b.num_classes()];
+    for &k in dirty {
+        is_dirty[k as usize] = true;
+    }
     let mut worklist: Vec<usize> = Vec::new();
     let mut domains: FastMap<ClassId, ObjSet> = FastMap::default();
-    for (index, spec) in specs.iter().enumerate() {
-        if !touches(spec, &|k| dirty.contains(&k)) {
+    for index in 0..specs.len() {
+        if !touches(index, &|k| is_dirty[k as usize]) {
             continue;
         }
-        let terms = terms_of(spec);
+        let terms = terms_of(index);
         if terms.iter().all(|t| object(t).is_some()) {
             let ground: Vec<Object> = terms.iter().filter_map(object).collect();
-            if !spec.table.contains(&ground) {
+            if !specs[index].table.contains(&ground) {
                 return None;
             }
             continue;
         }
-        built.insert(index, terms);
-        queued.insert(index);
+        built[index] = Some(terms);
+        queued[index] = true;
         worklist.push(index);
     }
     let mut support: Vec<ObjSet> = Vec::new();
     let mut scratch: Vec<u32> = Vec::new();
     let mut seen: Vec<(ClassId, Object)> = Vec::new();
     while let Some(index) = worklist.pop() {
-        queued.remove(&index);
+        queued[index] = false;
         let table = specs[index].table;
-        let terms = built[&index].clone();
+        let terms = built[index].clone().expect("a queued constraint is built");
         for t in &terms {
             if let Resolved::Class(k) = t {
                 domains.entry(*k).or_insert_with(|| b.domain(*k).clone());
@@ -1678,13 +1988,13 @@ fn narrow(
                 return None;
             }
             // Revisit every other constraint over this class.
-            for (other, spec) in specs.iter().enumerate() {
-                if other == index || queued.contains(&other) || !touches(spec, &|c| c == k) {
+            for other in 0..specs.len() {
+                if other == index || queued[other] || !touches(other, &|c| c == k) {
                     continue;
                 }
-                let terms = built.entry(other).or_insert_with(|| terms_of(spec));
+                let terms = built[other].get_or_insert_with(|| terms_of(other));
                 if terms.iter().any(|t| object(t).is_none()) {
-                    queued.insert(other);
+                    queued[other] = true;
                     worklist.push(other);
                 }
             }
@@ -1717,9 +2027,7 @@ pub fn only_new_step(ctx: &Ctx, plan: &Plan, open: Open) -> bool {
         }
         for assign in &ctx.schema_of(plan, w).assigns {
             cs.clear();
-            if unifier(&assign.fact, w, fact, c, &mut cs)
-                && constrain(ctx, &plan.bindings, &cs).is_some()
-            {
+            if unifier(&assign.fact, w, fact, c, &mut cs) && consistent(&plan.bindings, &cs) {
                 return false;
             }
         }
@@ -1739,9 +2047,7 @@ pub fn only_new_step(ctx: &Ctx, plan: &Plan, open: Open) -> bool {
             value: value.clone(),
         };
         cs.clear();
-        if unifier(&ground, INIT_ID, fact, c, &mut cs)
-            && constrain(ctx, &plan.bindings, &cs).is_some()
-        {
+        if unifier(&ground, INIT_ID, fact, c, &mut cs) && consistent(&plan.bindings, &cs) {
             return false;
         }
     }
@@ -1788,6 +2094,7 @@ pub fn count_threat_options(ctx: &Ctx, plan: &Plan, threat: &Threat) -> Option<u
         n += 1;
     }
     let agrees = match (&f.value, &g.value) {
+        _ if ctx.positive => false,
         (LValue::Part { part: p, args: a }, LValue::Part { part: q, args: x }) if p == q => {
             f.inv
                 .iter()
@@ -2025,4 +2332,60 @@ fn break_symmetry(
                 Some((class, _)) => first_unused[&class].1 == *o,
             }
     });
+}
+
+/// The plan with only the links `keep_link` accepts (the conditions of the
+/// rest open again) and only the orderings `keep_order(a, b)` accepts, over
+/// the same steps and bindings: a weaker set of constraints, for
+/// generalising a nogood ([`super::learn`]). `keep_order` must accept a
+/// transitively closed set of pairs, each consistent; its threats are
+/// recomputed from the kept links.
+pub fn restricted(
+    ctx: &Ctx,
+    base: &Plan,
+    keep_link: impl Fn(&Link) -> bool,
+    keep_order: impl Fn(usize, usize) -> bool,
+) -> Option<Plan> {
+    let n = base.num_steps();
+    let mut orderings = Rc::new(BinaryOrderings::new());
+    for s in 1..=n {
+        orderings = orderings.refine_with_step(before(INIT_ID, s), s)?;
+    }
+    for a in 1..=n {
+        for b in 1..=n {
+            if a != b && keep_order(a, b) {
+                orderings = orderings.refine(before(a, b))?;
+            }
+        }
+    }
+    let mut plan = base.clone();
+    plan.orderings = orderings;
+    plan.threats = None;
+    plan.num_threats = 0;
+    let mut kept = Vec::new();
+    for link in chain::iter(&base.links) {
+        if keep_link(link) {
+            kept.push(*link);
+        } else {
+            plan.opens.cons(Open::new(link.consumer(), link.cond));
+            plan.num_opens += 1;
+        }
+    }
+    plan.links = None;
+    for link in kept.iter().rev() {
+        plan.links = chain::cons(*link, plan.links.take());
+    }
+    for link in kept {
+        // A kept link's producer must still precede its consumer.
+        if !plan.orderings.possibly_before(
+            link.producer(),
+            StepTime::AtEnd,
+            link.consumer(),
+            StepTime::AtStart,
+        ) {
+            return None;
+        }
+        link_threats(ctx, &mut plan, link);
+    }
+    Some(plan)
 }

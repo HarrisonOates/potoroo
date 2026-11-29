@@ -32,7 +32,7 @@ use crate::external::FdError;
 use crate::fasthash::{FastMap, FastSet};
 use crate::fdr::{Fact, ParseError, Task};
 use crate::heuristics::{HVal, Heuristic, OrderType, SelectionCriterion};
-use crate::lmcut::{BuildError as LmCutBuildError, FdrLmCut};
+use crate::lmcut_fdr::{BuildError as LmCutBuildError, FdrLmCut};
 use crate::orderings::{BinaryOrderings, Ordering, StepTime};
 use crate::params::{ActionCost, Parameters, SearchAlgorithm};
 use crate::plan::{GOAL_ID, INIT_ID};
@@ -43,12 +43,20 @@ use crate::search::{SearchContext, SearchProgress};
 #[path = "fdr_pocl/relax_diagnostic.rs"]
 mod relax_diagnostic;
 
+mod compiled_dump;
+mod dead_check;
+#[cfg(test)]
+mod dead_score;
 #[cfg(test)]
 mod effort_tests;
 mod flaw_type_diagnostic;
 #[cfg(test)]
 #[path = "fdr_pocl/forced_threat_tests.rs"]
 mod forced_threat_tests;
+mod gated;
+#[cfg(test)]
+mod h_score;
+mod lookahead;
 mod search_diagnostic;
 
 /// A committed real step. Init and goal are represented by [`INIT_ID`] and
@@ -117,6 +125,54 @@ pub struct Threat {
     pub link: usize,
 }
 
+/// Opt-in variants of `--preferred` (both off by default).
+///
+/// `POTOROO_PREF_SET=cl`: the preferred set comes from the causal-link
+/// relaxation's relaxed plan for the parent (committed steps free, see
+/// [`crate::cl_relax`]) instead of the static FF graph: a new step is preferred
+/// when its operator is in that relaxed plan, a link when its producer is the
+/// relaxed plan's supporter of the condition (the initial state or that
+/// committed step), and an ordering refinement always.
+///
+/// `POTOROO_PREF_SCHED=fd[:BOOST]`: Fast Downward's alternation open list in
+/// place of the fixed 5:1 schedule: the queue with the lower priority is
+/// popped and its priority incremented, and each popped plan whose primary
+/// rank is the best yet lowers the preferred queue's priority by BOOST
+/// (default 1000, as `lazy_greedy`; `fd:0` is plain alternation, as
+/// `eager_greedy`). Every child stays in the regular queue either way.
+#[derive(Debug, Clone, Copy, Default)]
+struct PreferredMode {
+    cl: bool,
+    /// Reuse the heuristic's CLFF pass (`POTOROO_PREF_REUSE=0` disables).
+    reuse: bool,
+    boost: Option<i64>,
+}
+
+fn preferred_mode() -> PreferredMode {
+    static MODE: std::sync::OnceLock<PreferredMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| PreferredMode {
+        cl: std::env::var("POTOROO_PREF_SET").is_ok_and(|v| v == "cl"),
+        reuse: std::env::var("POTOROO_PREF_REUSE").map_or(true, |v| v != "0"),
+        boost: std::env::var("POTOROO_PREF_SCHED").ok().and_then(|v| {
+            let rest = v.strip_prefix("fd")?;
+            match rest.strip_prefix(':') {
+                Some(n) => n.parse().ok(),
+                None if rest.is_empty() => Some(1000),
+                None => None,
+            }
+        }),
+    })
+}
+
+/// A parent's preferred set (see [`PreferredMode`]).
+enum Preferences {
+    /// Operators of the static FF relaxed plan.
+    Ff(FastSet<usize>),
+    /// The causal-link relaxation's relaxed plan; `None` when it found the
+    /// plan dead (nothing preferred).
+    Cl(Option<Rc<crate::cl_relax::Support>>),
+}
+
 /// Copy-on-write `extend` that allocates once, and not at all when there is
 /// nothing to add -- most refinements introduce no new threat, and cloning the
 /// threat list to append zero entries is pure waste.
@@ -167,6 +223,14 @@ pub struct PartialPlan {
     /// variable another value" test. See [`crate::cutset::FactMutexes`] and
     /// `Planner::with_pruning`.
     edelete: Option<Rc<crate::cutset::FactMutexes>>,
+    /// SNLP protection against assignments of the protected value itself.
+    positive_threats: bool,
+    /// `POTOROO_FDR_STRIPS_THREATS=1`: an effect whose own guard (its `pre`
+    /// or an effect condition) requires the protected variable to hold a
+    /// value other than the protected one cannot run inside the interval,
+    /// so it is not a threat — the STRIPS delete-list test. See
+    /// `docs/fdr-nodes.md` for the soundness argument.
+    strips_threats: bool,
     id: usize,
     /// Set once the search has expanded this plan; see `Plan::expanded`.
     expanded: Cell<bool>,
@@ -197,6 +261,8 @@ impl PartialPlan {
             cost: 0,
             disjunctions: Rc::new(Vec::new()),
             edelete: None,
+            positive_threats: false,
+            strips_threats: false,
             id: 0,
             expanded: Cell::new(false),
         };
@@ -233,6 +299,8 @@ impl PartialPlan {
             cost,
             disjunctions: Rc::new(Vec::new()),
             edelete: None,
+            positive_threats: false,
+            strips_threats: false,
             id: 0,
             expanded: Cell::new(false),
         };
@@ -331,7 +399,7 @@ impl PartialPlan {
                 for (effect_index, effect) in
                     task.operators[step.operator].effects.iter().enumerate()
                 {
-                    if effect_e_deletes(effect, link.condition, self.edelete.as_deref())
+                    if self.effect_threatens(effect, link.condition)
                         && !self.effect_cannot_fire(task, step, effect_index)
                     {
                         threats.push(Threat {
@@ -401,6 +469,14 @@ impl PartialPlan {
     /// threatens a link nor establishes one: a confrontation refinement
     /// suppressed it, or the step is already committed against one of the
     /// effect's conditions.
+    fn effect_threatens(&self, effect: &crate::fdr::Effect, protected: Fact) -> bool {
+        if self.strips_threats && effect_requires_other_value(effect, protected) {
+            return false;
+        }
+        effect_e_deletes(effect, protected, self.edelete.as_deref())
+            || (self.positive_threats && effect.assignment() == protected)
+    }
+
     fn effect_cannot_fire(&self, task: &Task, step: &Step, effect: usize) -> bool {
         if self.effect_suppressed(step.id, effect) {
             return true;
@@ -585,7 +661,7 @@ impl PartialPlan {
             return false;
         };
         self.can_be_inside(step.id, link)
-            && effect_e_deletes(effect, link.condition, self.edelete.as_deref())
+            && self.effect_threatens(effect, link.condition)
             && !self.effect_cannot_fire(task, step, threat.effect)
     }
 
@@ -650,7 +726,7 @@ impl PartialPlan {
         }
         let start = additions.len();
         for (effect_index, effect) in task.operators[step.operator].effects.iter().enumerate() {
-            if effect_e_deletes(effect, link.condition, self.edelete.as_deref())
+            if self.effect_threatens(effect, link.condition)
                 && !self.effect_cannot_fire(task, step, effect_index)
             {
                 if effect.conditions.is_empty() {
@@ -779,6 +855,12 @@ pub struct SearchStats {
     pub nodes_visited: usize,
     /// Children admitted to the additional preferred queue.
     pub preferred_generated: usize,
+    /// Time spent in separate relaxation passes for preferred sets
+    /// (`POTOROO_PREF_SET=cl`), and how many there were.
+    pub preferred_nanos: u128,
+    pub preferred_passes: usize,
+    /// Preferred sets taken from the heuristic's own evaluation instead.
+    pub preferred_reused: usize,
     /// Unexpanded plans selected from that queue (including terminal plans).
     pub preferred_selected: usize,
     pub h_evals: usize,
@@ -817,6 +899,10 @@ pub enum Outcome {
 pub fn translate(ctx: &SearchContext<'_>) -> Result<Task, Error> {
     let (domain_pddl, problem_pddl) = crate::pddl_emit::emit_original(ctx.domain, ctx.problem);
     let sas = crate::external::run_fd_translate(&domain_pddl, &problem_pddl)?;
+    // Diagnostic (`POTOROO_DUMP_SAS=PATH`): keep the translator's output.
+    if let Ok(path) = std::env::var("POTOROO_DUMP_SAS") {
+        let _ = std::fs::write(path, &sas);
+    }
     Ok(Task::parse(&sas)?)
 }
 
@@ -1017,6 +1103,9 @@ struct Planner<'a> {
     fact_graph: Option<crate::fdr_pruning::FactGraph>,
     /// The compiled relaxation behind `CLADD`/`CLFF`; see [`crate::cl_relax`].
     compiled: crate::cl_relax::CompiledRelaxation,
+    /// `POTOROO_PREF_SET=cl`: relaxed plans kept from the heuristic's own CLFF
+    /// evaluation of a plan, by plan id, until that plan is expanded.
+    pref_cache: std::cell::RefCell<FastMap<usize, Rc<crate::cl_relax::Support>>>,
     /// The task's fact landmarks, for `LM`; see
     /// [`crate::cl_relax::CompiledRelaxation::fact_landmarks`].
     landmarks: Vec<Fact>,
@@ -1027,6 +1116,27 @@ struct Planner<'a> {
     symmetry: Option<crate::symmetry::SymmetryTable>,
     /// Achievers skipped as non-canonical, folded into `pruned` at the end.
     symmetry_skipped: Cell<usize>,
+    /// Guarded relaxed reachability for `LMCUTR` (`POTOROO_GATED=1`, off by
+    /// default); see [`gated`].
+    gated: Option<gated::Gated>,
+    /// Compiled-task h^2 dead-plan test (`POTOROO_DEADH2`, off by default);
+    /// see [`dead_check`].
+    dead_h2: Option<dead_check::DeadH2>,
+    /// `POTOROO_LMCUTR_GOALS` (off by default): a second `LMCUTR`
+    /// evaluation whose goals also include the task goal (`1`) or the task
+    /// goal and every condition of every committed step (`2`); the larger
+    /// value is used. Prototype of the heuristic-gap study.
+    lmcutr_goals: u8,
+    /// Free-task lookahead bound (`POTOROO_LOOKAHEAD=N`, off by default);
+    /// see [`lookahead`].
+    lookahead: Option<lookahead::Lookahead>,
+    /// VHPOP-style direct reuse for `ADDR` (`POTOROO_FDR_DIRECT_REUSE=1`, off
+    /// by default); see `direct_reuse_estimate`.
+    direct_reuse: bool,
+    /// Consumers evaluated singly by the ordering-aware `LMCUTR` bound
+    /// (`POTOROO_LMCUTR_ORDERED=K`; 0, the default, turns it off); see
+    /// `ordered_lmcut`.
+    ordered_reuse: usize,
 }
 
 impl<'a> Planner<'a> {
@@ -1120,6 +1230,7 @@ impl<'a> Planner<'a> {
             operator_preconditions,
             effect_requirements,
             compiled,
+            pref_cache: Default::default(),
             landmarks,
             derived_supports,
             base_relaxed,
@@ -1144,6 +1255,22 @@ impl<'a> Planner<'a> {
             minimality: false,
             symmetry: None,
             symmetry_skipped: Cell::new(0),
+            gated: std::env::var("POTOROO_GATED")
+                .is_ok_and(|v| v == "1")
+                .then(|| gated::Gated::new(task))
+                .flatten(),
+            dead_h2: dead_check::DeadH2::from_env(task),
+            lmcutr_goals: std::env::var("POTOROO_LMCUTR_GOALS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            lookahead: lookahead::Lookahead::from_env(task),
+            direct_reuse: std::env::var_os("POTOROO_FDR_DIRECT_REUSE")
+                .is_some_and(|value| value != "0"),
+            ordered_reuse: std::env::var("POTOROO_LMCUTR_ORDERED")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0),
         }
     }
 
@@ -1187,12 +1314,15 @@ impl<'a> Planner<'a> {
             if !matches!(
                 params.search_algorithm,
                 SearchAlgorithm::A | SearchAlgorithm::Gbfs
-            ) {
+            ) && !(preferred_mode().cl && params.search_algorithm == SearchAlgorithm::LazyGbfs)
+            {
                 return Err(Error::Unsupported(
                     "preferred operators require native FDR A or GBFS search".into(),
                 ));
             }
-            crate::ff::validate(self.task, params.action_cost).map_err(Error::Unsupported)?;
+            if !preferred_mode().cl {
+                crate::ff::validate(self.task, params.action_cost).map_err(Error::Unsupported)?;
+            }
         }
         for term in params.heuristic.terms() {
             match term {
@@ -1201,6 +1331,7 @@ impl<'a> Planner<'a> {
                 | HVal::Oc
                 | HVal::Uc
                 | HVal::Buc
+                | HVal::MaxG
                 | HVal::SPlusOc
                 | HVal::Ucpop
                 | HVal::Add
@@ -1436,6 +1567,8 @@ impl<'a> Planner<'a> {
             })
             .collect();
         let mut diagnostic = search_diagnostic::Diagnostic::from_env(self.task);
+        let mut sas_dump = compiled_dump::Dump::from_env();
+        let mut lineage = compiled_dump::Lineage::from_env(self.task);
         let mut progress_memory = crate::memory::ProgressMemory::default();
         let n_orders = params.flaw_orders.len();
         let inf = RankTerm::INFINITY;
@@ -1470,7 +1603,7 @@ impl<'a> Planner<'a> {
                 return (Outcome::LimitReached, stats);
             }
         }
-        if params.preferred_operators
+        if (params.preferred_operators && !preferred_mode().cl)
             || params
                 .heuristic
                 .terms()
@@ -1496,6 +1629,9 @@ impl<'a> Planner<'a> {
 
         let mut initial_plan = PartialPlan::initial(self.task);
         initial_plan.edelete = self.edelete.clone();
+        initial_plan.positive_threats = params.positive_threats;
+        initial_plan.strips_threats =
+            std::env::var_os("POTOROO_FDR_STRIPS_THREATS").is_some_and(|value| value != "0");
         let initial = Rc::new(initial_plan);
         let mut queues: Vec<BinaryHeap<QueuedPlan<P>>> =
             (0..n_orders).map(|_| BinaryHeap::new()).collect();
@@ -1544,10 +1680,21 @@ impl<'a> Planner<'a> {
         let mut best_h = inf;
         let mut boost_budget = 0usize;
         let mut expand_count = 0usize;
+        // Queue priorities for `POTOROO_PREF_SCHED=fd` (regular, preferred).
+        let mut priorities = [0i64; 2];
         let mut current_rank0 = RankTerm::ZERO;
         let pea =
             params.partial_expansion && alg == SearchAlgorithm::A && !params.preferred_operators;
         let mut pea_lower: FastMap<usize, f32> = FastMap::default();
+        let pathmax = alg == SearchAlgorithm::A
+            && params.weight == 1.0
+            && order_params
+                .iter()
+                .all(|order| matches!(order.heuristic.terms().first(), Some(HVal::LmCutR)))
+            && std::env::var_os("POTOROO_NO_PATHMAX").is_none();
+        // Report each new primary rank (f under A*) when first popped.
+        let report_layers = std::env::var_os("POTOROO_PROGRESS").is_some();
+        let mut top_rank: Option<RankTerm> = None;
         let mut trace: usize = std::env::var("POTOROO_TRACE")
             .ok()
             .and_then(|value| value.parse().ok())
@@ -1567,6 +1714,29 @@ impl<'a> Planner<'a> {
         loop {
             let mut next_f_limit = inf;
             while let Some(plan) = current_plan.clone() {
+                // With `-p threats`, a popped plan's forced threats are
+                // resolved in place before anything else looks at it: each
+                // would otherwise cost a queue entry and an evaluation. A
+                // threat with no repair leaves the plan without children.
+                let mut dead = false;
+                let plan = if params.prune.threats && !plan.threats.is_empty() {
+                    let before = stats.threat_forced;
+                    match self.propagate_threats((*plan).clone(), params, usize::MAX, &mut stats) {
+                        Some(forced) if stats.threat_forced > before => {
+                            let mut forced = forced;
+                            forced.id = plan.id;
+                            forced.expanded = Cell::new(plan.expanded.get());
+                            Rc::new(forced)
+                        }
+                        Some(_) => plan,
+                        None => {
+                            dead = true;
+                            plan
+                        }
+                    }
+                } else {
+                    plan
+                };
                 if params.preferred_operators {
                     plan.expanded.set(true);
                 }
@@ -1579,6 +1749,12 @@ impl<'a> Planner<'a> {
                         "a complete plan still holds an undischarged ordering disjunction"
                     );
                     if let Some(operators) = linearize_and_validate(&plan, self.task) {
+                        if let Some(dump) = sas_dump.as_ref() {
+                            dump.solution(self.task, &plan);
+                        }
+                        if let Some(lineage) = lineage.as_mut() {
+                            lineage.solution(self.task, &plan);
+                        }
                         return (
                             Outcome::Solved(Solution {
                                 plan: (*plan).clone(),
@@ -1601,6 +1777,7 @@ impl<'a> Planner<'a> {
                         is_alt,
                         &mut boost_budget,
                         &mut expand_count,
+                        &mut priorities,
                         &mut stats,
                     );
                     if let Some(reason) = stop_expired!() {
@@ -1615,6 +1792,74 @@ impl<'a> Planner<'a> {
                     break;
                 }
                 stats.nodes_visited += 1;
+                if let Some(dump) = sas_dump.as_mut() {
+                    dump.visit(self.task, &plan, current_rank0, stats.nodes_visited);
+                }
+                if let Some(lineage) = lineage.as_mut() {
+                    lineage.popped(self.task, &plan, current_rank0, stats.nodes_visited);
+                }
+                if !dead {
+                    if let Some(test) = self
+                        .dead_h2
+                        .as_ref()
+                        .filter(|test| test.mode != dead_check::Mode::Gen)
+                    {
+                        if test.is_dead(self.task, &plan) {
+                            if test.mode == dead_check::Mode::Shadow {
+                                if let Some(lineage) = lineage.as_mut() {
+                                    lineage.flag(plan.id);
+                                }
+                            } else {
+                                dead = true;
+                            }
+                        }
+                    }
+                }
+                // Free-task lookahead at pop (`POTOROO_LOOKAHEAD`, off by
+                // default): a plan whose bound beats its f goes back to the
+                // queue with the larger f instead of being expanded.
+                let mut requeue: Option<f32> = None;
+                if !dead && pathmax && !plan.complete(self.task) {
+                    if let (Some(lookahead), Some(lmcut), RankTerm::Score(f)) = (
+                        self.lookahead.as_ref(),
+                        self.lmcut.as_ref().ok(),
+                        current_rank0,
+                    ) {
+                        let free: Vec<usize> = plan.steps().map(|step| step.operator).collect();
+                        let target = (f - plan.cost() as f32).max(0.0) as u32;
+                        match lookahead.bound(self.task, lmcut, &free, target) {
+                            None => dead = true,
+                            Some(bound) => {
+                                let raised = plan.cost() as f32 + bound as f32;
+                                if raised > f {
+                                    lookahead.stats.borrow_mut().raised += 1;
+                                    requeue = Some(raised);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(raised) = requeue {
+                    let (own, _) = self.rank_both(&plan, &order_params[current_order], &mut stats);
+                    reserve_queue_entry(&mut queues[current_order]);
+                    queues[current_order].push(QueuedPlan {
+                        plan: P::ready(plan.clone()),
+                        rank: own.with_primary_score(raised),
+                        is_lazy: false,
+                    });
+                    dead = true;
+                    stats.pruned = stats.pruned.wrapping_sub(1);
+                }
+                if report_layers
+                    && requeue.is_none()
+                    && top_rank.is_none_or(|top| current_rank0 > top)
+                {
+                    top_rank = Some(current_rank0);
+                    eprintln!(
+                        "layer f={:?} expanded={} generated={}",
+                        current_rank0, stats.nodes_visited, stats.nodes_generated
+                    );
+                }
                 stats.max_steps = stats.max_steps.max(plan.num_steps());
                 stats.max_open_conditions =
                     stats.max_open_conditions.max(plan.num_open_conditions());
@@ -1622,6 +1867,14 @@ impl<'a> Planner<'a> {
                 stats.max_disjunctions = stats.max_disjunctions.max(plan.pending_disjunctions());
                 if is_dual || is_alt {
                     plan.expanded.set(true);
+                }
+                if params.preferred_operators {
+                    if let Some(boost) = preferred_mode().boost {
+                        if current_rank0 < best_h {
+                            best_h = current_rank0;
+                            priorities[1] -= boost;
+                        }
+                    }
                 }
                 if is_dual {
                     if current_rank0 < best_h {
@@ -1636,18 +1889,28 @@ impl<'a> Planner<'a> {
                 // to existing steps and ordering refinements. This is guidance,
                 // never a restriction on which successors remain available.
                 let preferred = params.preferred_operators.then(|| {
+                    if preferred_mode().cl {
+                        return Preferences::Cl(self.compiled_support(&plan, &mut stats));
+                    }
                     let reuse = params
                         .heuristic
                         .terms()
                         .iter()
                         .any(|t| matches!(t, HVal::FfR | HVal::FfOcR));
-                    self.ff_plan(&plan, params, reuse)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .collect::<FastSet<_>>()
+                    Preferences::Ff(
+                        self.ff_plan(&plan, params, reuse)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .collect::<FastSet<_>>(),
+                    )
                 });
                 let selected = self.select_flaw(&plan, &params.flaw_orders[current_order]);
-                let children = self.refine_selected(&plan, &selected);
+                let children = if dead {
+                    stats.pruned += 1;
+                    Vec::new()
+                } else {
+                    self.refine_selected(&plan, &selected)
+                };
                 if trace > 0 {
                     trace -= 1;
                     let (rank, _) = self.rank_both(&plan, &order_params[current_order], &mut stats);
@@ -1695,9 +1958,14 @@ impl<'a> Planner<'a> {
                 });
                 let mut pea_next = f32::INFINITY;
                 for mut child in children {
-                    let is_preferred = preferred
-                        .as_ref()
-                        .is_some_and(|actions| Self::preferred_refinement(&plan, &child, actions));
+                    let is_preferred = preferred.as_ref().is_some_and(|prefs| match prefs {
+                        Preferences::Ff(actions) => {
+                            Self::preferred_refinement(&plan, &child, actions)
+                        }
+                        Preferences::Cl(support) => {
+                            self.preferred_cl_refinement(&plan, &child, support.as_deref())
+                        }
+                    });
                     let forced_before = stats.supporter_forced;
                     let threats_before = stats.threat_forced;
                     if params.prune.supporters {
@@ -1768,6 +2036,12 @@ impl<'a> Planner<'a> {
                         stats.pruned += 1;
                         continue;
                     }
+                    if self.dead_h2.as_ref().is_some_and(|test| {
+                        test.mode == dead_check::Mode::Gen && test.is_dead(self.task, &child)
+                    }) {
+                        stats.pruned += 1;
+                        continue;
+                    }
                     child.id = stats.nodes_generated;
                     // A child is a clone of its parent, which is being
                     // expanded right now.
@@ -1798,11 +2072,24 @@ impl<'a> Planner<'a> {
                         alt_gbfs_rank = Some(g_rank);
                         (a_rank, false)
                     } else {
-                        (
-                            self.rank_both(&child, &order_params[order_index], &mut stats)
-                                .0,
-                            false,
-                        )
+                        let mut rank = self
+                            .rank_both(&child, &order_params[order_index], &mut stats)
+                            .0;
+                        // Path-max: every completion of the child completes
+                        // its parent, so the parent's admissible f bounds the
+                        // child's too. LM-cut is not consistent, and reusing
+                        // a new step's effects can lower it by more than the
+                        // step costs.
+                        if pathmax {
+                            if let (RankTerm::Score(parent), RankTerm::Score(f)) =
+                                (current_rank0, rank.primary(child.id))
+                            {
+                                if f < parent {
+                                    rank = rank.with_primary_score(parent);
+                                }
+                            }
+                        }
+                        (rank, false)
                     };
 
                     let primary = rank.primary(child.id);
@@ -1850,9 +2137,12 @@ impl<'a> Planner<'a> {
                             secondary_queues[order_index].push(QueuedPlan {
                                 plan: child.clone(),
                                 rank,
-                                is_lazy: false,
+                                is_lazy: lazy_push,
                             });
                             stats.preferred_generated += 1;
+                        }
+                        if let Some(lineage) = lineage.as_mut() {
+                            lineage.child(plan.id, child.id());
                         }
                         reserve_queue_entry(&mut queues[order_index]);
                         queues[order_index].push(QueuedPlan {
@@ -1967,6 +2257,7 @@ impl<'a> Planner<'a> {
                         is_alt,
                         &mut boost_budget,
                         &mut expand_count,
+                        &mut priorities,
                         &mut stats,
                     );
                 }
@@ -2897,6 +3188,37 @@ impl<'a> Planner<'a> {
                 .is_some_and(|step| actions.contains(&step.operator))
     }
 
+    /// [`PreferredMode::cl`]: classify the immediate refinement against the
+    /// parent's causal-link relaxed plan.
+    fn preferred_cl_refinement(
+        &self,
+        parent: &PartialPlan,
+        child: &PartialPlan,
+        support: Option<&crate::cl_relax::Support>,
+    ) -> bool {
+        use crate::cl_relax::Supporter;
+        let Some(support) = support else {
+            return false;
+        };
+        if child.num_steps() > parent.num_steps() {
+            return child
+                .steps()
+                .next()
+                .is_some_and(|step| support.uses(step.operator));
+        }
+        if child.num_links() > parent.num_links() {
+            let Some(link) = child.links().next() else {
+                return false;
+            };
+            return match support.supporter(self.compiled.encode(link.condition)) {
+                Some(Supporter::Initial) => link.producer == INIT_ID,
+                Some(Supporter::Step(index)) => link.producer == index + 1,
+                _ => false,
+            };
+        }
+        true
+    }
+
     fn ff_estimate(&self, plan: &PartialPlan, params: &Parameters, reuse: bool) -> Option<f32> {
         self.ff_plan(plan, params, reuse)
             .map(|actions| actions.len() as f32)
@@ -2975,6 +3297,10 @@ impl<'a> Planner<'a> {
                     let value = f32::from(threats > 0);
                     rank.push(value);
                     grank.push(value);
+                }
+                HVal::MaxG => {
+                    rank.push(-g);
+                    grank.push(-g);
                 }
                 HVal::SPlusOc => {
                     let h = params.weight * opens as f32;
@@ -3194,6 +3520,50 @@ impl<'a> Planner<'a> {
     /// closure instead is quadratic in the plan, and a greedy queue that dives
     /// into a four-hundred-step plan spent every millisecond there.
     fn compiled_estimate(&self, plan: &PartialPlan) -> Option<crate::cl_relax::Estimate> {
+        if preferred_mode().cl && preferred_mode().reuse {
+            // One pass gives the estimate and the relaxed plan the plan's
+            // preferred children are read from when it is expanded.
+            let (estimate, support) = self.compiled_support_pass(plan)?;
+            self.pref_cache
+                .borrow_mut()
+                .insert(plan.id, Rc::new(support));
+            return Some(estimate);
+        }
+        self.compiled.evaluate(&self.compiled_steps(plan))
+    }
+
+    fn compiled_support_pass(
+        &self,
+        plan: &PartialPlan,
+    ) -> Option<(crate::cl_relax::Estimate, crate::cl_relax::Support)> {
+        let queries: Vec<usize> = plan
+            .open_conditions()
+            .map(|open| self.compiled.encode(open.condition))
+            .collect();
+        self.compiled
+            .evaluate_support(&self.compiled_steps(plan), &queries)
+    }
+
+    /// The compiled relaxation's relaxed plan for this plan, for preferred
+    /// refinements (`POTOROO_PREF_SET=cl`): the one the heuristic's own
+    /// evaluation left, or a fresh pass.
+    fn compiled_support(
+        &self,
+        plan: &PartialPlan,
+        stats: &mut SearchStats,
+    ) -> Option<Rc<crate::cl_relax::Support>> {
+        if let Some(support) = self.pref_cache.borrow_mut().remove(&plan.id) {
+            stats.preferred_reused += 1;
+            return Some(support);
+        }
+        let started = Instant::now();
+        let support = self.compiled_support_pass(plan).map(|(_, s)| Rc::new(s));
+        stats.preferred_nanos += started.elapsed().as_nanos();
+        stats.preferred_passes += 1;
+        support
+    }
+
+    fn compiled_steps(&self, plan: &PartialPlan) -> Vec<crate::cl_relax::CompiledStep> {
         use crate::cl_relax::CompiledStep;
         let mut compiled = vec![CompiledStep::default(); plan.num_steps()];
         for link in plan.links() {
@@ -3228,7 +3598,7 @@ impl<'a> Planner<'a> {
                 }
             }
         }
-        self.compiled.evaluate(&compiled)
+        compiled
     }
 
     /// How many of the task's fact landmarks no step of the plan produces and
@@ -3255,29 +3625,102 @@ impl<'a> Planner<'a> {
     }
 
     fn lmcut_estimate(&self, plan: &PartialPlan, reuse: bool) -> Option<f32> {
-        let reusable = if reuse {
-            plan.steps()
-                .flat_map(|step| {
-                    self.task.operators[step.operator]
-                        .effects
-                        .iter()
-                        .enumerate()
-                        .filter(|&(index, _)| !plan.effect_cannot_fire(self.task, step, index))
-                        .map(|(_, effect)| effect.assignment())
-                })
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        let goals = plan
-            .open_conditions()
-            .map(|open| open.condition)
-            .collect::<Vec<_>>();
-        self.lmcut
+        // Native LM-cut is validated against conditional effects, so every
+        // effect of a committed step fires.
+        let committed = plan.steps().filter(|_| reuse).map(|step| step.operator);
+        let goals = plan.open_conditions().map(|open| open.condition);
+        let lmcut = self
+            .lmcut
             .as_ref()
-            .expect("native LM-cut was validated before search")
-            .evaluate(reusable, goals)
-            .map(|value| value as f32)
+            .expect("native LM-cut was validated before search");
+        let mut value = lmcut.evaluate_plan(committed.clone(), goals.clone())?;
+        if self.lmcutr_goals > 0 && reuse {
+            // Every linearised completion executes each committed step and
+            // ends in a goal state, so its relaxed run reaches the task goal
+            // and every committed step's conditions too: more goals for the
+            // same relaxation, still a lower bound.
+            let mut more: Vec<Fact> = goals.collect();
+            more.extend(self.task.goals.iter().copied());
+            if self.lmcutr_goals >= 2 {
+                for step in plan.steps() {
+                    more.extend(self.task.operators[step.operator].preconditions());
+                }
+            }
+            more.sort_unstable();
+            more.dedup();
+            value = value.max(lmcut.evaluate_plan(committed.clone(), more)?);
+        }
+        if reuse && self.ordered_reuse > 0 {
+            value = value.max(self.ordered_lmcut(plan)?);
+        }
+        if reuse && self.gated.as_ref().is_some_and(|gated| gated.is_dead(plan)) {
+            return None;
+        }
+        Some(value as f32)
+    }
+
+    /// Ordering-aware `LMCUTR` bound (`POTOROO_LMCUTR_ORDERED=K`, off by
+    /// default). For a set `C` of committed consumers, only the committed
+    /// steps that may precede some member of `C` are free actions, and the
+    /// goals are the open conditions of `C`. Any completion, linearised,
+    /// reaches every such open condition by the time its last consumer in
+    /// `C` starts; the committed steps in that prefix may precede a member of
+    /// `C`, so they are among the free actions, and the new steps in it are
+    /// a subset of the completion's new steps. So the relaxed prefix is a
+    /// relaxed plan for these goals costing at most the completion's new
+    /// steps, and LM-cut (at most h+) is a lower bound. Tokens are off: their
+    /// landmark argument counts consumers over the whole plan. Evaluated for
+    /// the union of all non-goal consumers and for each of the `K` consumers
+    /// with the most open conditions; the plan's bound is the maximum.
+    /// `None`: some set's goals are relaxed-unreachable, so no completion.
+    fn ordered_lmcut(&self, plan: &PartialPlan) -> Option<u32> {
+        let lmcut = self
+            .lmcut
+            .as_ref()
+            .expect("native LM-cut was validated before search");
+        let mut consumers: Vec<(usize, usize)> = Vec::new();
+        for open in plan.open_conditions() {
+            if open.consumer == GOAL_ID {
+                continue;
+            }
+            match consumers.iter_mut().find(|(c, _)| *c == open.consumer) {
+                Some((_, n)) => *n += 1,
+                None => consumers.push((open.consumer, 1)),
+            }
+        }
+        if consumers.is_empty() {
+            return Some(0);
+        }
+        let before = |step: usize, consumer: usize| {
+            step != consumer
+                && plan.orderings.possibly_before(
+                    step,
+                    StepTime::AtEnd,
+                    consumer,
+                    StepTime::AtStart,
+                )
+        };
+        let evaluate = |set: &[usize]| {
+            let committed: Vec<usize> = plan
+                .steps()
+                .filter(|step| set.iter().any(|&c| before(step.id, c)))
+                .map(|step| step.operator)
+                .collect();
+            let goals = plan
+                .open_conditions()
+                .filter(|open| set.contains(&open.consumer))
+                .map(|open| open.condition);
+            lmcut.evaluate_plan_with(committed, goals, false)
+        };
+        let all: Vec<usize> = consumers.iter().map(|&(c, _)| c).collect();
+        let mut best = evaluate(&all)?;
+        if all.len() > 1 {
+            consumers.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            for &(consumer, _) in consumers.iter().take(self.ordered_reuse) {
+                best = best.max(evaluate(&[consumer])?);
+            }
+        }
+        Some(best)
     }
 
     fn tadd2(&self, plan: &PartialPlan) -> f32 {
@@ -3369,11 +3812,56 @@ impl<'a> Planner<'a> {
     }
 
     fn open_estimate(&self, plan: &PartialPlan, reuse: bool) -> AddEstimate {
+        if reuse && self.direct_reuse {
+            return self.direct_reuse_estimate(plan);
+        }
         let values = self.relaxed_values(plan, reuse);
         let mut estimate = AddEstimate::default();
         for open in plan.open_conditions() {
             let cost = values.cost[open.condition.variable][open.condition.value];
             let work = values.work[open.condition.variable][open.condition.value];
+            estimate.cost += cost;
+            estimate.work = sum_effort(estimate.work, work);
+        }
+        estimate
+    }
+
+    /// VHPOP's `ADDR` (`POTOROO_FDR_DIRECT_REUSE=1`): an open condition costs
+    /// nothing (one unit of work) when a committed step that may precede its
+    /// consumer has an effect assigning that fact; otherwise it keeps its
+    /// plan-independent `h_add` value. Committed effects are not propagated
+    /// through the relaxed graph, so a step cannot discount its own
+    /// preconditions or anything ordered before it.
+    fn direct_reuse_estimate(&self, plan: &PartialPlan) -> AddEstimate {
+        let values = &self.base_relaxed;
+        let mut estimate = AddEstimate::default();
+        for open in plan.open_conditions() {
+            let fact = open.condition;
+            let reusable = plan.steps().any(|step| {
+                step.id != open.consumer
+                    && plan.orderings.possibly_before(
+                        step.id,
+                        StepTime::AtEnd,
+                        open.consumer,
+                        StepTime::AtStart,
+                    )
+                    && self.task.operators[step.operator]
+                        .effects
+                        .iter()
+                        .enumerate()
+                        .any(|(index, effect)| {
+                            effect.assignment() == fact
+                                && !plan.effect_cannot_fire(self.task, step, index)
+                        })
+            });
+            let (cost, work) = if reusable {
+                (0.0, 1)
+            } else {
+                (
+                    values.cost[fact.variable][fact.value],
+                    values.work[fact.variable][fact.value],
+                )
+            };
             estimate.cost += cost;
             estimate.work = sum_effort(estimate.work, work);
         }
@@ -3505,15 +3993,27 @@ impl<'a> Planner<'a> {
         is_alt: bool,
         boost_budget: &mut usize,
         expand_count: &mut usize,
+        priorities: &mut [i64; 2],
         stats: &mut SearchStats,
     ) -> (Option<Rc<PartialPlan>>, RankTerm) {
         let alt_use_secondary = is_alt && {
             *expand_count += 1;
             (*expand_count).is_multiple_of(2)
         };
+        let fd_schedule = params.preferred_operators && preferred_mode().boost.is_some();
         let prefer_secondary = params.preferred_operators && {
-            *expand_count += 1;
-            !(*expand_count).is_multiple_of(6)
+            if fd_schedule {
+                // Fast Downward's alternation: the lower priority (the
+                // regular queue on ties) among the non-empty queues.
+                let secondary_empty = secondary.as_deref().is_none_or(BinaryHeap::is_empty);
+                let use_secondary =
+                    !secondary_empty && (primary.is_empty() || priorities[1] < priorities[0]);
+                priorities[usize::from(use_secondary)] += 1;
+                use_secondary
+            } else {
+                *expand_count += 1;
+                !(*expand_count).is_multiple_of(6)
+            }
         };
         loop {
             if params
@@ -3563,6 +4063,13 @@ impl<'a> Planner<'a> {
             } else {
                 self.rank_both(&plan, params, stats).0
             };
+            // Preferred lazy GBFS (only with `POTOROO_PREF_SET=cl`) is Fast
+            // Downward's `lazy_greedy`: a plan evaluated on pop is expanded
+            // at once, not queued again.
+            if params.preferred_operators && rank.primary(plan.id).is_finite() {
+                let primary_rank = rank.primary(plan.id);
+                return (Some(plan), primary_rank);
+            }
             if rank.primary(plan.id).is_finite() {
                 reserve_queue_entry(primary);
                 primary.push(QueuedPlan {
@@ -3573,6 +4080,16 @@ impl<'a> Planner<'a> {
             }
         }
     }
+}
+
+/// Whether `effect` can fire only when `protected`'s variable holds another
+/// value: its `pre` or one of its conditions names a different value of the
+/// protected variable. Such an effect is not a STRIPS deleter of `protected`
+/// (the translator's delete list holds only the required old value).
+fn effect_requires_other_value(effect: &crate::fdr::Effect, protected: Fact) -> bool {
+    let other = |fact: Fact| fact.variable == protected.variable && fact.value != protected.value;
+    (effect.variable == protected.variable && effect.pre.is_some_and(|pre| pre != protected.value))
+        || effect.conditions.iter().any(|&condition| other(condition))
 }
 
 fn effect_clobbers(variable: usize, post: usize, protected: Fact) -> bool {
@@ -4003,9 +4520,6 @@ impl QueueStorage for Rc<PartialPlan> {
 struct NewStepBase {
     parent: Rc<PartialPlan>,
     link: Rc<Chain<CausalLink>>,
-    orderings: Rc<BinaryOrderings>,
-    open_tail: Option<Rc<Chain<OpenCondition>>>,
-    open_count: usize,
 }
 
 impl NewStepBase {
@@ -4023,14 +4537,28 @@ impl NewStepBase {
         base.clone()
     }
 
+    /// Builds the child again. The orderings and the remaining open
+    /// conditions are recomputed here rather than kept in the base: a queued
+    /// base would otherwise hold its own copy of the ordering rows.
     fn materialize(&self, planner: &Planner<'_>, operator: usize, id: usize) -> Rc<PartialPlan> {
-        let mut opens = NewStepOpenConditions {
-            consumer: self.parent.next_step_id(),
-            tail: self.open_tail.clone(),
-            inherited_count: self.open_count,
-            share: false,
-            prefixes: FastMap::default(),
+        let open = OpenCondition {
+            consumer: self.link.head.consumer,
+            condition: self.link.head.condition,
         };
+        let mut opens = NewStepOpenConditions::new(&self.parent, &open, false);
+        let orderings = self
+            .parent
+            .orderings
+            .refine_with_step(
+                Ordering::new(
+                    self.parent.next_step_id(),
+                    StepTime::AtEnd,
+                    open.consumer,
+                    StepTime::AtStart,
+                ),
+                self.parent.next_step_id(),
+            )
+            .expect("an admitted new-step child has consistent orderings");
         let mut child = planner
             .add_step(
                 &self.parent,
@@ -4038,7 +4566,7 @@ impl NewStepBase {
                     operator,
                     effect: self.link.head.effect.unwrap(),
                 },
-                self.orderings.clone(),
+                orderings,
                 self.link.clone(),
                 &mut opens,
             )
@@ -4049,30 +4577,7 @@ impl NewStepBase {
     }
 
     fn new(parent: Rc<PartialPlan>, link: Rc<Chain<CausalLink>>) -> Self {
-        let open = OpenCondition {
-            consumer: link.head.consumer,
-            condition: link.head.condition,
-        };
-        let opens = NewStepOpenConditions::new(&parent, &open, false);
-        let orderings = parent
-            .orderings
-            .refine_with_step(
-                Ordering::new(
-                    parent.next_step_id(),
-                    StepTime::AtEnd,
-                    open.consumer,
-                    StepTime::AtStart,
-                ),
-                parent.next_step_id(),
-            )
-            .expect("an admitted new-step child has consistent orderings");
-        Self {
-            parent,
-            link,
-            orderings,
-            open_tail: opens.tail,
-            open_count: opens.inherited_count,
-        }
+        Self { parent, link }
     }
 }
 
@@ -4320,6 +4825,7 @@ mod tests {
                 false,
                 &mut 0,
                 &mut count,
+                &mut [0, 0],
                 &mut stats,
             );
             let Some(plan) = plan else { break };
@@ -5005,8 +5511,17 @@ mod tests {
                         let second = if newest_first { older } else { older + 1 };
                         for expected in [first, second] {
                             let (next, _) = planner.pop_next(
-                                &mut queue, None, &params, lazy, greedy, false, false, &mut 0,
-                                &mut 0, &mut stats,
+                                &mut queue,
+                                None,
+                                &params,
+                                lazy,
+                                greedy,
+                                false,
+                                false,
+                                &mut 0,
+                                &mut 0,
+                                &mut [0, 0],
+                                &mut stats,
                             );
                             assert_eq!(next.unwrap().id, expected, "{name} lazy={lazy}");
                         }
@@ -5799,6 +6314,63 @@ mod tests {
 
         assert_eq!(planner.lmcut_estimate(&plan, false), Some(2.0));
         assert_eq!(planner.lmcut_estimate(&plan, true), Some(1.0));
+    }
+
+    #[test]
+    fn ordered_lmcutr_ignores_steps_after_the_consumer() {
+        let mut task = travel_task();
+        task.operators.push(Operator {
+            name: "drive truck nice paris".to_string(),
+            prevail: vec![],
+            effects: vec![Effect {
+                conditions: vec![],
+                variable: 0,
+                pre: Some(2),
+                post: 0,
+            }],
+            cost: 1,
+        });
+        let mut planner = Planner::new(&task);
+        // Step 1 drives lyon -> nice and still needs lyon; step 2 drives
+        // paris -> lyon but is ordered after step 1, so cannot support it.
+        let mut plan = PartialPlan::initial(&task);
+        plan.push_step(Step { id: 1, operator: 1 });
+        plan.push_step(Step { id: 2, operator: 0 });
+        plan.push_open(OpenCondition {
+            consumer: 1,
+            condition: Fact::new(0, 1),
+        });
+        plan.orderings = plan
+            .orderings
+            .refine_with_step(Ordering::new(1, StepTime::AtEnd, 2, StepTime::AtStart), 2)
+            .unwrap();
+        planner.ordered_reuse = 0;
+        let free = planner.lmcut_estimate(&plan, true);
+        planner.ordered_reuse = 1;
+        let ordered = planner.lmcut_estimate(&plan, true);
+        assert!(free < ordered, "{free:?} vs {ordered:?}");
+        // The only completion adds one more paris -> lyon before step 1.
+        assert_eq!(ordered, Some(1.0));
+    }
+
+    #[test]
+    fn strips_threats_skip_effects_that_require_another_value() {
+        let task = travel_task();
+        // paris -> lyon requires paris, so it cannot run while nice holds.
+        let paris_lyon = &task.operators[0].effects[0];
+        assert!(effect_requires_other_value(paris_lyon, Fact::new(0, 2)));
+        assert!(!effect_requires_other_value(paris_lyon, Fact::new(0, 0)));
+        let mut unguarded = paris_lyon.clone();
+        unguarded.pre = None;
+        assert!(!effect_requires_other_value(&unguarded, Fact::new(0, 2)));
+        unguarded.conditions = vec![Fact::new(0, 1)];
+        assert!(effect_requires_other_value(&unguarded, Fact::new(0, 2)));
+
+        let mut plan = PartialPlan::initial(&task);
+        assert!(plan.effect_threatens(paris_lyon, Fact::new(0, 2)));
+        plan.strips_threats = true;
+        assert!(!plan.effect_threatens(paris_lyon, Fact::new(0, 2)));
+        assert!(plan.effect_threatens(paris_lyon, Fact::new(0, 0)));
     }
 
     #[test]

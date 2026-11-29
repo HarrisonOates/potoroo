@@ -35,6 +35,15 @@ thiserror = "2"
 # Pure-Rust LP modelling + solver (microlp backend) for the Lplan heuristic. No
 # system libraries required, so the core stays buildable everywhere.
 good_lp = { version = "1.13", default-features = false, features = ["microlp"] }
+# The same solver without good_lp's expression building, for the per-node
+# OCSEQ ranking (already in the lockfile through good_lp).
+microlp = "0.4"
+
+# microlp 0.4.0 with one addition, `Solution::add_constraint_bordered` (a row
+# added without refactorising the basis), for the incremental SEQ LP. The
+# crate is otherwise unchanged, so good_lp's (Lplan's) solves are as before.
+[patch.crates-io]
+microlp = { path = "vendor/microlp" }
 
 [dev-dependencies]
 assert_cmd = "2"

@@ -255,13 +255,43 @@ impl CompiledRelaxation {
     /// completion. Finite numeric costs saturate at u32::MAX; saturation
     /// never turns a reached fact into a dead end.
     pub fn evaluate(&self, steps: &[CompiledStep]) -> Option<Estimate> {
+        self.evaluate_inner(steps, None)
+    }
+
+    /// As [`Self::evaluate`], also returning the relaxed plan's support
+    /// ([`Support`]) for preferred refinements: its operators, and the best
+    /// supporters of the `queries` facts (by encoding).
+    pub fn evaluate_support(
+        &self,
+        steps: &[CompiledStep],
+        queries: &[usize],
+    ) -> Option<(Estimate, Support)> {
+        let mut support = Support {
+            achievers: queries.iter().map(|&q| (q, Supporter::Unreached)).collect(),
+            ..Support::default()
+        };
+        let estimate = self.evaluate_inner(steps, Some(&mut support))?;
+        Some((estimate, support))
+    }
+
+    fn evaluate_inner(
+        &self,
+        steps: &[CompiledStep],
+        mut support: Option<&mut Support>,
+    ) -> Option<Estimate> {
         // Facts: the task's, then `done(s)` for each step. Actions: the
         // static ones, then per step one `run` action and one per conditional
         // effect, all zero-cost.
         let num_facts = self.num_facts + steps.len();
         let done = |step: usize| self.num_facts + step;
         let mut dynamic: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+        // The step each dynamic action belongs to (only for `support`).
+        let mut dynamic_step: Vec<usize> = Vec::new();
         for (index, step) in steps.iter().enumerate() {
+            if support.is_some() {
+                dynamic_step.push(index);
+                dynamic_step.extend(std::iter::repeat_n(index, step.conditional_effects.len()));
+            }
             let mut preconditions = step.preconditions.clone();
             preconditions.extend(step.predecessors.iter().map(|&p| done(p)));
             preconditions.sort_unstable();
@@ -428,6 +458,9 @@ impl CompiledRelaxation {
                     if !operators_chosen[operator] {
                         operators_chosen[operator] = true;
                         ff = ff.saturating_add(a.cost);
+                        if let Some(support) = support.as_deref_mut() {
+                            support.operators.push(operator);
+                        }
                     }
                 }
                 stack.extend(a.preconditions.iter().copied());
@@ -436,10 +469,61 @@ impl CompiledRelaxation {
             }
         }
 
+        if let Some(support) = support {
+            support.operators.sort_unstable();
+            for (fact, supporter) in &mut support.achievers {
+                *supporter = match achiever.get(*fact).copied().flatten() {
+                    _ if fact_cost.get(*fact).copied().flatten().is_none() => Supporter::Unreached,
+                    None => Supporter::Initial,
+                    Some(action) if action < num_static => match self.actions[action].operator {
+                        Some(operator) => Supporter::Operator(operator),
+                        None => Supporter::Axiom,
+                    },
+                    Some(action) => Supporter::Step(dynamic_step[action - num_static]),
+                };
+            }
+        }
         Some(Estimate {
             add: add as f32,
             ff: ff as f32,
         })
+    }
+}
+
+/// Who supplies a task fact in the relaxation's cheapest-achiever (`h_add`)
+/// derivation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Supporter {
+    Unreached,
+    /// True initially.
+    Initial,
+    /// An effect of this task operator.
+    Operator(usize),
+    /// An axiom's support clause.
+    Axiom,
+    /// The committed step at this index of the step list.
+    Step(usize),
+}
+
+/// The relaxed plan behind one CLFF evaluation: the task operators it uses
+/// (sorted), and the best supporters of the facts asked about.
+#[derive(Debug, Clone, Default)]
+pub struct Support {
+    pub operators: Vec<usize>,
+    pub achievers: Vec<(usize, Supporter)>,
+}
+
+impl Support {
+    pub fn uses(&self, operator: usize) -> bool {
+        self.operators.binary_search(&operator).is_ok()
+    }
+
+    /// The supporter of `fact`, when it was asked about.
+    pub fn supporter(&self, fact: usize) -> Option<Supporter> {
+        self.achievers
+            .iter()
+            .find(|(f, _)| *f == fact)
+            .map(|(_, s)| *s)
     }
 }
 
@@ -533,6 +617,32 @@ mod tests {
             r.evaluate(&[set_a, set_b]),
             Some(Estimate { add: 0.0, ff: 0.0 })
         );
+    }
+
+    #[test]
+    fn support_names_the_relaxed_plan_and_each_facts_supporter() {
+        let task = task();
+        let r = relaxation(&task);
+        let facts: Vec<usize> = [(0, 0), (0, 1), (1, 1)]
+            .iter()
+            .map(|&(v, x)| r.encode(Fact::new(v, x)))
+            .collect();
+        let (estimate, support) = r.evaluate_support(&[], &facts).expect("reachable");
+        assert_eq!(estimate, r.evaluate(&[]).unwrap());
+        assert_eq!(support.operators, vec![0, 1]);
+        assert_eq!(support.supporter(facts[0]), Some(Supporter::Initial));
+        assert_eq!(support.supporter(facts[1]), Some(Supporter::Operator(0)));
+        assert_eq!(support.supporter(facts[2]), Some(Supporter::Operator(1)));
+        // A committed, runnable `set-a` supplies `a`: the relaxed plan drops
+        // the operator and names the step.
+        let set_a = CompiledStep {
+            effects: vec![r.encode(Fact::new(0, 1))],
+            ..CompiledStep::default()
+        };
+        let (_, support) = r.evaluate_support(&[set_a], &facts).expect("reachable");
+        assert_eq!(support.operators, vec![1]);
+        assert!(support.uses(1) && !support.uses(0));
+        assert_eq!(support.supporter(facts[1]), Some(Supporter::Step(0)));
     }
 
     #[test]

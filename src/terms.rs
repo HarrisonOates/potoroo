@@ -184,6 +184,7 @@ impl TermTable {
         }
         let mut result = Vec::new();
         if let Some(p) = parent {
+            #[allow(clippy::needless_range_loop)]
             for i in 0..p.object_names.len() {
                 let o = Object(i as u32);
                 if types.subtype(p.object_types[i], ty) {

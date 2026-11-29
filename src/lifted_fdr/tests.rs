@@ -488,6 +488,8 @@ fn solve_config(
             flaw_order: crate::heuristics::FlawSelectionOrder::parse("ZLIFO").unwrap(),
             heuristic: kind,
             degree_binding: false,
+            weight: None,
+            pathmax: None,
         }],
         node_limit: 200_000,
         ..super::Config::default()
@@ -550,4 +552,56 @@ fn solve_diag() {
         super::Outcome::LimitReached => println!("limit"),
     }
     println!("{stats:?} {:?}", start.elapsed());
+}
+
+/// FDR states visited by random walks from the initial state.
+pub(crate) fn random_walk_states(
+    domain: &Domain,
+    problem: &Problem,
+    walks: usize,
+    depth: usize,
+) -> Vec<FdrState> {
+    let task = LiftedTask::compile(domain, problem).expect("compile");
+    let mut seed = 0x9E3779B97F4A7C15u64;
+    let mut rand = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let mut states = Vec::new();
+    for _ in 0..walks {
+        let mut fdr: FdrState = task.init.clone().into_iter().collect();
+        for _ in 0..depth {
+            states.push(fdr.clone());
+            let mut all = fdr_atoms(&task, &fdr);
+            all.extend(task.static_atoms.iter().cloned());
+            let mut successors = Vec::new();
+            for (index, schema) in task.schemas.iter().enumerate() {
+                let mut positive: Vec<Atom> = schema
+                    .conditions
+                    .iter()
+                    .filter_map(|c| task.atom_of(c))
+                    .collect();
+                positive.extend(schema.statics.iter().cloned());
+                for sub in substitutions(
+                    domain,
+                    problem,
+                    &schema.parameters,
+                    &task.var_types,
+                    &positive,
+                    &all,
+                ) {
+                    if fdr_applicable(&task, index, &sub, &fdr) {
+                        successors.push(fdr_apply(&task, index, &sub, &fdr));
+                    }
+                }
+            }
+            if successors.is_empty() {
+                break;
+            }
+            fdr = successors.swap_remove(rand(successors.len()));
+        }
+    }
+    states
 }
