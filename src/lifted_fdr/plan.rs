@@ -389,6 +389,13 @@ pub struct Ctx<'a> {
     /// Single-term instances only; see [`consumed_once`] for which parts
     /// qualify.
     pub consumed_once: Vec<Vec<(u16, u32, u16)>>,
+    /// Per schema and assignment, the condition the schema requires of the
+    /// same instance (same variable, same terms), if any. A step that needs
+    /// `v(x) = h` at its start cannot run while a link holds `v(x)` at a
+    /// value `h` cannot equal, so it does not threaten that link
+    /// ([`guard_excludes`]). Off unless `POTOROO_LFDR_GUARD=1`: the threats it
+    /// drops often carry forced orderings that prune the search.
+    pub guards: Vec<Vec<Option<u16>>>,
 }
 
 /// [`Ctx::consumed_once`]. A value part `a` of variable `v` holds at most
@@ -557,10 +564,32 @@ impl<'a> Ctx<'a> {
             init_instances.entry(*var).or_default().insert(inv.clone());
         }
         let consumed_once = consumed_once(task);
+        let guard_off = !std::env::var("POTOROO_LFDR_GUARD").is_ok_and(|v| v == "1");
+        let guards = task
+            .schemas
+            .iter()
+            .map(|schema| {
+                schema
+                    .assigns
+                    .iter()
+                    .map(|a| {
+                        if guard_off {
+                            return None;
+                        }
+                        schema
+                            .conditions
+                            .iter()
+                            .position(|c| c.var == a.fact.var && c.inv == a.fact.inv)
+                            .map(|i| i as u16)
+                    })
+                    .collect()
+            })
+            .collect();
         Ctx {
             task,
             types,
             consumed_once,
+            guards,
             init_instances,
             init_rows,
             static_tables,
@@ -768,6 +797,44 @@ fn before(a: usize, b: usize) -> Ordering {
 
 /// Whether step `w`'s assignment may clobber `link` under the current
 /// orderings and bindings.
+/// Whether step `w`'s condition on the instance its assignment `assign`
+/// writes ([`Ctx::guards`]) rules out `w` running while `f` (a condition of
+/// step `c`, protected by a link) holds: the two values cannot be equal.
+///
+/// Sound in place of the threat: in a linearisation of a complete plan,
+/// take the earliest step `s` whose condition fails, with link `q -> s`,
+/// and the first step `z` after `q` writing the instance before `s`.
+/// Were `z`'s threat on the link kept, it would be ordered out of the
+/// interval; so it was excluded here, yet at `z`'s start the instance
+/// still holds `q`'s value, which `z`'s condition cannot equal: `z` fails
+/// first. Not used for positive threats.
+fn guard_excludes(
+    ctx: &Ctx,
+    plan: &Plan,
+    b: &LBindings,
+    w: usize,
+    assign: u16,
+    f: &LFact,
+    c: usize,
+) -> bool {
+    if ctx.positive {
+        return false;
+    }
+    let schema = ctx.schema_of(plan, w);
+    let Some(i) = ctx.guards[plan.bindings.steps()[w - 1] as usize][assign as usize] else {
+        return false;
+    };
+    let h = &schema.conditions[i as usize];
+    match (&h.value, &f.value) {
+        (LValue::None, LValue::None) => false,
+        (LValue::Part { part: p, args: a }, LValue::Part { part: q, args: x }) if p == q => !a
+            .iter()
+            .zip(x)
+            .all(|(y, v)| b.terms_can_equal(*y, w, *v, c)),
+        _ => true,
+    }
+}
+
 pub fn threatens(ctx: &Ctx, plan: &Plan, w: usize, assign: u16, link: &Link) -> bool {
     if w == link.producer() || w == link.consumer() {
         return false;
@@ -794,6 +861,9 @@ pub fn threatens(ctx: &Ctx, plan: &Plan, w: usize, assign: u16, link: &Link) -> 
         .zip(&g.inv)
         .all(|(t, u)| b.terms_can_equal(*u, w, *t, c))
     {
+        return false;
+    }
+    if guard_excludes(ctx, plan, b, w, assign, f, c) {
         return false;
     }
     if ctx.positive {
@@ -2176,6 +2246,8 @@ pub fn count_threat_options(ctx: &Ctx, plan: &Plan, threat: &Threat) -> Option<u
 /// computed once so that the options under many candidate bindings cost
 /// only codesignation tests ([`viable_values`]).
 struct ThreatProbe<'c> {
+    plan: &'c Plan,
+    assign: u16,
     w: usize,
     c: usize,
     f: &'c LFact,
@@ -2187,7 +2259,7 @@ struct ThreatProbe<'c> {
 }
 
 impl<'c> ThreatProbe<'c> {
-    fn new(ctx: &'c Ctx, plan: &Plan, threat: &Threat) -> Self {
+    fn new(ctx: &'c Ctx, plan: &'c Plan, threat: &Threat) -> Self {
         let link = &threat.link;
         let w = threat.step();
         let c = link.consumer();
@@ -2223,6 +2295,8 @@ impl<'c> ThreatProbe<'c> {
             }
         }
         ThreatProbe {
+            plan,
+            assign: threat.assign,
             w,
             c,
             f,
@@ -2254,6 +2328,9 @@ impl<'c> ThreatProbe<'c> {
                 .zip(&g.inv)
                 .all(|(t, u)| b.terms_can_equal(*u, w, *t, c))
         {
+            return false;
+        }
+        if guard_excludes(ctx, self.plan, b, w, self.assign, f, c) {
             return false;
         }
         if ctx.positive {
@@ -2345,6 +2422,12 @@ fn distinct_feasible(
     b: &LBindings,
     domains: &mut crate::fasthash::FastMap<ClassId, ObjSet>,
 ) -> bool {
+    let domain_of = |k: ClassId| -> &ObjSet { domains.get(&k).unwrap_or_else(|| b.domain(k)) };
+    // Clique membership by class id; `hits` counts each clique member of a
+    // candidate's distinct list once (the list may repeat a class).
+    let mut in_clique: Vec<bool> = vec![false; b.num_classes()];
+    let mut counted: Vec<u32> = vec![u32::MAX; b.num_classes()];
+    let mut round: u32 = 0;
     for start in b.unbound_classes() {
         let adjacent: Vec<ClassId> = b
             .distinct(start)
@@ -2352,26 +2435,39 @@ fn distinct_feasible(
             .copied()
             .filter(|&d| b.domain(d).len() > 1)
             .collect();
-        if adjacent.is_empty() {
+        // The clique has at most `1 + adjacent` members and covers at least
+        // the start's domain: no violation possible when that is as large.
+        if adjacent.is_empty() || domain_of(start).len() > adjacent.len() {
             continue;
         }
-        let domain_of =
-            |k: ClassId, domains: &crate::fasthash::FastMap<ClassId, ObjSet>| -> ObjSet {
-                domains
-                    .get(&k)
-                    .cloned()
-                    .unwrap_or_else(|| b.domain(k).clone())
-            };
         let mut clique = vec![start];
-        let mut union = domain_of(start, domains);
+        in_clique[start as usize] = true;
+        let mut union = domain_of(start).clone();
+        let mut infeasible = false;
         for u in adjacent {
-            if clique.iter().all(|c| b.distinct(u).contains(c)) {
-                clique.push(u);
-                union.union_with(&domain_of(u, domains));
-                if clique.len() > union.len() {
-                    return false;
+            round += 1;
+            let mut hits = 0;
+            for &c in b.distinct(u) {
+                if in_clique[c as usize] && counted[c as usize] != round {
+                    counted[c as usize] = round;
+                    hits += 1;
                 }
             }
+            if hits == clique.len() {
+                clique.push(u);
+                in_clique[u as usize] = true;
+                union.union_with(domain_of(u));
+                if clique.len() > union.len() {
+                    infeasible = true;
+                    break;
+                }
+            }
+        }
+        for &c in &clique {
+            in_clique[c as usize] = false;
+        }
+        if infeasible {
+            return false;
         }
     }
     true
