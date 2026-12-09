@@ -14,7 +14,7 @@ cargo build --release
 ./target/release/potoroo examples/blocks-world-domain.pddl examples/sussman-anomaly.pddl
 ```
 
-The repository pins Rust 1.99.1. The default build is pure Rust.
+The repository pins Rust 1.100.1. The default build is pure Rust.
 Run `cargo test` for the test suite and `./target/release/potoroo -H` for help
 (`-h` selects a heuristic).
 

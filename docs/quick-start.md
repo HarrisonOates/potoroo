@@ -11,7 +11,7 @@ cargo build --release
 cargo test
 ```
 
-The repository pins Rust 1.99.1 (including Clippy and rustfmt) in
+The repository pins Rust 1.100.1 (including Clippy and rustfmt) in
 `rust-toolchain.toml`; rustup selects it automatically. CI uses the same version.
 
 The executable is `target/release/potoroo`. The default build is pure Rust.

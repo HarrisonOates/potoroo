@@ -46,12 +46,12 @@ jobs:
           sudo apt-get install --no-install-recommends -y g++ make bison flex gengetopt unzip patch
       - name: Build pinned frontends with explicit duration provenance
         run: python3 scripts/htn/build_panda.py .ci/panda-parser .ci/panda-grounder
-      - run: rustup toolchain install 1.99.1 --profile minimal
+      - run: rustup toolchain install 1.100.1 --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: htn-panda
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Require real grounding and independent certificate verification
-        run: cargo +1.99.1 test --locked --features htn --test htn_pipeline
+        run: cargo +1.100.1 test --locked --features htn --test htn_pipeline
       - name: Check makespan and resource limits against independent oracles
-        run: cargo +1.99.1 test --locked --features htn --test htn_makespan
+        run: cargo +1.100.1 test --locked --features htn --test htn_makespan

@@ -200,11 +200,6 @@ pub struct Plan {
     /// Newest first.
     pub opens: super::seq::Seq<Open>,
     pub threats: Option<Rc<Chain<Threat>>>,
-    /// Threats the threatening step's own condition already rules out
-    /// ([`guard_excludes`], `POTOROO_LFDR_GUARD=1`): never flaws and never
-    /// in the way of completion, but still propagated by [`force_threats`]
-    /// (a forced ordering, or a dead end).
-    pub lazy: Option<Rc<Chain<Threat>>>,
     pub orderings: Rc<BinaryOrderings>,
     pub bindings: LBindings,
     pub cost: usize,
@@ -394,13 +389,6 @@ pub struct Ctx<'a> {
     /// Single-term instances only; see [`consumed_once`] for which parts
     /// qualify.
     pub consumed_once: Vec<Vec<(u16, u32, u16)>>,
-    /// Per schema and assignment, the condition the schema requires of the
-    /// same instance (same variable, same terms), if any. A step that needs
-    /// `v(x) = h` at its start cannot run while a link holds `v(x)` at a
-    /// value `h` cannot equal, so it does not threaten that link
-    /// ([`guard_excludes`]). Off unless `POTOROO_LFDR_GUARD=1`: the threats it
-    /// drops often carry forced orderings that prune the search.
-    pub guards: Vec<Vec<Option<u16>>>,
 }
 
 /// [`Ctx::consumed_once`]. A value part `a` of variable `v` holds at most
@@ -569,32 +557,10 @@ impl<'a> Ctx<'a> {
             init_instances.entry(*var).or_default().insert(inv.clone());
         }
         let consumed_once = consumed_once(task);
-        let guard_off = !std::env::var("POTOROO_LFDR_GUARD").is_ok_and(|v| v == "1");
-        let guards = task
-            .schemas
-            .iter()
-            .map(|schema| {
-                schema
-                    .assigns
-                    .iter()
-                    .map(|a| {
-                        if guard_off {
-                            return None;
-                        }
-                        schema
-                            .conditions
-                            .iter()
-                            .position(|c| c.var == a.fact.var && c.inv == a.fact.inv)
-                            .map(|i| i as u16)
-                    })
-                    .collect()
-            })
-            .collect();
         Ctx {
             task,
             types,
             consumed_once,
-            guards,
             init_instances,
             init_rows,
             static_tables,
@@ -741,7 +707,6 @@ impl Plan {
             num_opens: ctx.task.goal.len(),
             opens,
             threats: None,
-            lazy: None,
             orderings: Rc::new(BinaryOrderings::new()),
             bindings,
             cost: 0,
@@ -795,15 +760,6 @@ impl Plan {
         self.threats = chain::cons(threat, self.threats.take());
         self.num_threats += 1;
     }
-
-    /// Adds a threat of [`threat_kind`] `kind`.
-    fn add_threat_kind(&mut self, kind: Option<bool>, threat: Threat) {
-        match kind {
-            None => {}
-            Some(false) => self.add_threat(threat),
-            Some(true) => self.lazy = chain::cons(threat, self.lazy.take()),
-        }
-    }
 }
 
 fn before(a: usize, b: usize) -> Ordering {
@@ -812,68 +768,7 @@ fn before(a: usize, b: usize) -> Ordering {
 
 /// Whether step `w`'s assignment may clobber `link` under the current
 /// orderings and bindings.
-/// Whether step `w`'s condition on the instance its assignment `assign`
-/// writes ([`Ctx::guards`]) rules out `w` running while `f` (a condition of
-/// step `c`, protected by a link) holds: the two values cannot be equal.
-///
-/// Sound in place of the threat: in a linearisation of a complete plan,
-/// take the earliest step `s` whose condition fails, with link `q -> s`,
-/// and the first step `z` after `q` writing the instance before `s`.
-/// Were `z`'s threat on the link kept, it would be ordered out of the
-/// interval; so it was excluded here, yet at `z`'s start the instance
-/// still holds `q`'s value, which `z`'s condition cannot equal: `z` fails
-/// first. Not used for positive threats.
-fn guard_excludes(
-    ctx: &Ctx,
-    plan: &Plan,
-    b: &LBindings,
-    w: usize,
-    assign: u16,
-    f: &LFact,
-    c: usize,
-) -> bool {
-    if ctx.positive {
-        return false;
-    }
-    let schema = ctx.schema_of(plan, w);
-    let Some(i) = ctx.guards[plan.bindings.steps()[w - 1] as usize][assign as usize] else {
-        return false;
-    };
-    let h = &schema.conditions[i as usize];
-    match (&h.value, &f.value) {
-        (LValue::None, LValue::None) => false,
-        (LValue::Part { part: p, args: a }, LValue::Part { part: q, args: x }) if p == q => !a
-            .iter()
-            .zip(x)
-            .all(|(y, v)| b.terms_can_equal(*y, w, *v, c)),
-        _ => true,
-    }
-}
-
 pub fn threatens(ctx: &Ctx, plan: &Plan, w: usize, assign: u16, link: &Link) -> bool {
-    threat_kind(ctx, plan, w, assign, link) == Some(false)
-}
-
-/// `None` when `w` does not threaten `link`, else whether the threat is
-/// lazy ([`Plan::lazy`]).
-fn threat_kind(ctx: &Ctx, plan: &Plan, w: usize, assign: u16, link: &Link) -> Option<bool> {
-    if !threatens_raw(ctx, plan, w, assign, link) {
-        return None;
-    }
-    let f = ctx.condition(plan, link.consumer(), link.cond);
-    Some(guard_excludes(
-        ctx,
-        plan,
-        &plan.bindings,
-        w,
-        assign,
-        f,
-        link.consumer(),
-    ))
-}
-
-/// [`threatens`] without the guard.
-fn threatens_raw(ctx: &Ctx, plan: &Plan, w: usize, assign: u16, link: &Link) -> bool {
     if w == link.producer() || w == link.consumer() {
         return false;
     }
@@ -919,11 +814,8 @@ fn link_threats(ctx: &Ctx, plan: &mut Plan, link: Link) {
     for w in 1..=plan.num_steps() {
         let schema = ctx.schema_of(plan, w);
         for (a, assign) in schema.assigns.iter().enumerate() {
-            if assign.fact.var == var {
-                plan.add_threat_kind(
-                    threat_kind(ctx, plan, w, a as u16, &link),
-                    Threat::new(w, a as u16, link),
-                );
+            if assign.fact.var == var && threatens(ctx, plan, w, a as u16, &link) {
+                plan.add_threat(Threat::new(w, a as u16, link));
             }
         }
     }
@@ -935,7 +827,9 @@ fn step_threats(ctx: &Ctx, plan: &mut Plan, w: usize) {
     let n = ctx.schema_of(plan, w).assigns.len();
     for link in links {
         for a in 0..n as u16 {
-            plan.add_threat_kind(threat_kind(ctx, plan, w, a, &link), Threat::new(w, a, link));
+            if threatens(ctx, plan, w, a, &link) {
+                plan.add_threat(Threat::new(w, a, link));
+            }
         }
     }
 }
@@ -1488,25 +1382,17 @@ impl Witness {
 /// The plan without threats that no longer threaten; the same plan when
 /// every threat still does.
 pub fn without_stale_threats(ctx: &Ctx, plan: Rc<Plan>) -> Rc<Plan> {
-    let stale: Vec<(Threat, Option<bool>)> = chain::iter(&plan.threats)
-        .filter_map(
-            |t| match threat_kind(ctx, &plan, t.step(), t.assign, &t.link) {
-                Some(false) => None,
-                kind => Some((*t, kind)),
-            },
-        )
+    let stale: Vec<Threat> = chain::iter(&plan.threats)
+        .filter(|t| !threatens(ctx, &plan, t.step(), t.assign, &t.link))
+        .copied()
         .collect();
     if stale.is_empty() {
         return plan;
     }
     let mut pruned = (*plan).clone();
-    for (t, kind) in stale {
+    for t in stale {
         pruned.threats = chain::remove(&pruned.threats, &t);
         pruned.num_threats -= 1;
-        // A threat the guard now rules out stays, lazily.
-        if kind == Some(true) {
-            pruned.lazy = chain::cons(t, pruned.lazy.take());
-        }
     }
     Rc::new(pruned)
 }
@@ -1550,21 +1436,14 @@ pub fn force_threats(ctx: &Ctx, plan: Rc<Plan>, rounds: usize) -> Option<Rc<Plan
     for _ in 0..rounds {
         let mut current: Option<Plan> = None;
         let mut removed: Vec<Threat> = Vec::new();
-        let mut to_lazy: Vec<Threat> = Vec::new();
         let threats: Vec<Threat> = chain::iter(&plan.threats).copied().collect();
         for t in threats {
             let p: &Plan = current.as_ref().unwrap_or(&plan);
             let link = &t.link;
             let w = t.step();
-            match threat_kind(ctx, p, w, t.assign, link) {
-                Some(false) => {}
-                kind => {
-                    if kind == Some(true) {
-                        to_lazy.push(t);
-                    }
-                    removed.push(t);
-                    continue;
-                }
+            if !threatens(ctx, p, w, t.assign, link) {
+                removed.push(t);
+                continue;
             }
             let Some(n) = count_threat_options(ctx, p, &t) else {
                 removed.push(t);
@@ -1616,54 +1495,7 @@ pub fn force_threats(ctx: &Ctx, plan: Rc<Plan>, rounds: usize) -> Option<Rc<Plan
                 _ => {}
             }
         }
-        // Lazy threats: only forced orderings and dead ends, never refined.
-        let mut lazy_gone: Vec<Threat> = Vec::new();
-        let lazy: Vec<Threat> = chain::iter(&plan.lazy).copied().collect();
-        for t in lazy {
-            let p: &Plan = current.as_ref().unwrap_or(&plan);
-            let link = &t.link;
-            let w = t.step();
-            if !threatens_raw(ctx, p, w, t.assign, link) {
-                lazy_gone.push(t);
-                continue;
-            }
-            match count_lazy_options(ctx, p, &t) {
-                None => lazy_gone.push(t),
-                Some(0) => return None,
-                Some(1) => {
-                    let demote = link.producer() != INIT_ID
-                        && p.orderings.possibly_before(
-                            w,
-                            StepTime::AtEnd,
-                            link.producer(),
-                            StepTime::AtStart,
-                        );
-                    let promote = link.consumer() != GOAL_ID
-                        && p.orderings.possibly_before(
-                            link.consumer(),
-                            StepTime::AtEnd,
-                            w,
-                            StepTime::AtStart,
-                        );
-                    let ordering = if demote {
-                        Some(before(w, link.producer()))
-                    } else if promote {
-                        Some(before(link.consumer(), w))
-                    } else {
-                        None
-                    };
-                    if let Some(o) = ordering {
-                        let orderings = p.orderings.refine(o)?;
-                        let mut next = current.take().unwrap_or_else(|| (*plan).clone());
-                        next.orderings = orderings;
-                        current = Some(next);
-                        lazy_gone.push(t);
-                    }
-                }
-                Some(_) => {}
-            }
-        }
-        if current.is_none() && removed.is_empty() && lazy_gone.is_empty() {
+        if current.is_none() && removed.is_empty() {
             break;
         }
         let mut next = current.unwrap_or_else(|| (*plan).clone());
@@ -1674,13 +1506,6 @@ pub fn force_threats(ctx: &Ctx, plan: Rc<Plan>, rounds: usize) -> Option<Rc<Plan
             let (kept, n) = chain::retain(&next.threats, |t| !gone.contains(t));
             next.threats = kept;
             next.num_threats = n;
-        }
-        if !lazy_gone.is_empty() {
-            let gone: std::collections::HashSet<Threat> = lazy_gone.into_iter().collect();
-            next.lazy = chain::retain(&next.lazy, |t| !gone.contains(t)).0;
-        }
-        for t in to_lazy {
-            next.lazy = chain::cons(t, next.lazy.take());
         }
         plan = Rc::new(next);
     }
@@ -2346,23 +2171,11 @@ pub fn count_threat_options(ctx: &Ctx, plan: &Plan, threat: &Threat) -> Option<u
     ThreatProbe::new(ctx, plan, threat).options(ctx, &plan.bindings)
 }
 
-/// [`count_threat_options`] for a lazy threat ([`Plan::lazy`]): the guard
-/// that made it lazy is not a resolution.
-fn count_lazy_options(ctx: &Ctx, plan: &Plan, threat: &Threat) -> Option<usize> {
-    let mut probe = ThreatProbe::new(ctx, plan, threat);
-    probe.guard = false;
-    probe.options(ctx, &plan.bindings)
-}
-
 /// The parts of [`count_threat_options`] that do not depend on bindings
 /// (the two facts, the ordering window and the promote/demote options),
 /// computed once so that the options under many candidate bindings cost
 /// only codesignation tests ([`viable_values`]).
 struct ThreatProbe<'c> {
-    plan: &'c Plan,
-    /// Whether [`guard_excludes`] removes the threat.
-    guard: bool,
-    assign: u16,
     w: usize,
     c: usize,
     f: &'c LFact,
@@ -2374,7 +2187,7 @@ struct ThreatProbe<'c> {
 }
 
 impl<'c> ThreatProbe<'c> {
-    fn new(ctx: &'c Ctx, plan: &'c Plan, threat: &Threat) -> Self {
+    fn new(ctx: &'c Ctx, plan: &Plan, threat: &Threat) -> Self {
         let link = &threat.link;
         let w = threat.step();
         let c = link.consumer();
@@ -2410,9 +2223,6 @@ impl<'c> ThreatProbe<'c> {
             }
         }
         ThreatProbe {
-            plan,
-            guard: true,
-            assign: threat.assign,
             w,
             c,
             f,
@@ -2444,9 +2254,6 @@ impl<'c> ThreatProbe<'c> {
                 .zip(&g.inv)
                 .all(|(t, u)| b.terms_can_equal(*u, w, *t, c))
         {
-            return false;
-        }
-        if self.guard && guard_excludes(ctx, self.plan, b, w, self.assign, f, c) {
             return false;
         }
         if ctx.positive {
@@ -2770,7 +2577,6 @@ pub fn restricted(
     let mut plan = base.clone();
     plan.orderings = orderings;
     plan.threats = None;
-    plan.lazy = None;
     plan.num_threats = 0;
     let mut kept = Vec::new();
     for link in chain::iter(&base.links) {
