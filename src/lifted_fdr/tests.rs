@@ -605,3 +605,52 @@ pub(crate) fn random_walk_states(
     }
     states
 }
+
+const CONSUME_DOMAIN: &str = "(define (domain consume)
+ (:predicates (bread ?b) (fresh ?b) (made ?s) (sandwich ?s) (free ?s) (uses ?s ?b) (eaten ?s))
+ (:action make :parameters (?s ?b)
+   :precondition (and (sandwich ?s) (bread ?b) (fresh ?b) (free ?s))
+   :effect (and (made ?s) (uses ?s ?b) (not (fresh ?b)) (not (free ?s))))
+ (:action eat :parameters (?s)
+   :precondition (and (sandwich ?s) (made ?s))
+   :effect (and (eaten ?s) (not (made ?s)))))";
+
+const CONSUME_PROBLEM: &str = "(define (problem c3) (:domain consume)
+ (:objects s1 s2 s3 b1 b2 b3)
+ (:init (sandwich s1) (sandwich s2) (sandwich s3) (free s1) (free s2) (free s3)
+   (bread b1) (bread b2) (bread b3) (fresh b1) (fresh b2) (fresh b3))
+ (:goal (and (eaten s1) (eaten s2) (eaten s3))))";
+
+/// `fresh ?b` holds only initially and `make` destroys it: each step
+/// consumes a distinct loaf. `made ?s` is written only by `make`, which
+/// consumes `free ?s` (initial only), so it holds at most once per sandwich
+/// and `eat` steps take distinct sandwiches too.
+#[test]
+fn consumed_once_facts_separate_steps() {
+    let (domain, problem) = load(CONSUME_DOMAIN, CONSUME_PROBLEM);
+    super::tests_tlmcut::with_ctx(&domain, &problem, |ctx| {
+        let make = ctx
+            .task
+            .schemas
+            .iter()
+            .position(|s| s.name == "make")
+            .unwrap();
+        // `fresh ?b` and `free ?s` are both consumed once.
+        assert_eq!(ctx.consumed_once[make].len(), 2, "{:?}", ctx.consumed_once);
+        let eat = ctx
+            .task
+            .schemas
+            .iter()
+            .position(|s| s.name == "eat")
+            .unwrap();
+        assert_eq!(ctx.consumed_once[eat].len(), 1, "{:?}", ctx.consumed_once);
+    });
+    let (outcome, stats) = solve_config(&domain, &problem, super::heuristic::Kind::Oc);
+    match outcome {
+        super::Outcome::Solved(solution) => {
+            super::search::validate(&domain, &problem, &solution).unwrap();
+            assert_eq!(solution.actions.len(), 6);
+        }
+        _ => panic!("not solved: {stats:?}"),
+    }
+}

@@ -380,6 +380,98 @@ pub struct Ctx<'a> {
     /// whatever value it writes, and agreement is no resolution. Sibling
     /// plans then have disjoint completions. `POTOROO_LFDR_POSITIVE=1`.
     pub positive: bool,
+    /// Per schema, the conditions `(index, variable, part)` it consumes
+    /// once and for all: it requires `v(x) = a` and overwrites `v(x)`, and no
+    /// schema writes part `a` of `v`. Only the initial state supplies such a
+    /// value, once per instance, so two steps can never consume the same
+    /// instance: a new step gets `x != x'` against every such step already in
+    /// the plan, instead of separable threats found and resolved later.
+    /// Single-term instances only; see [`consumed_once`] for which parts
+    /// qualify.
+    pub consumed_once: Vec<Vec<(u16, u32, u16)>>,
+}
+
+/// [`Ctx::consumed_once`]. A value part `a` of variable `v` holds at most
+/// once per instance when every assignment that writes it consumes, on the
+/// same instance of `v`, a part that itself holds at most once (parts no
+/// schema writes are the base case). Writers then only move an instance
+/// along an acyclic chain of such parts, entered only initially, so each
+/// part is visited at most once (childsnack: a sandwich goes `notexist`,
+/// `at_kitchen`, `ontray` once each). `POTOROO_LFDR_CONSUMED=base` keeps
+/// only the base case; `=0` disables the rule.
+fn consumed_once(task: &LiftedTask) -> Vec<Vec<(u16, u32, u16)>> {
+    let mode = std::env::var("POTOROO_LFDR_CONSUMED").unwrap_or_default();
+    if mode == "0" {
+        return vec![Vec::new(); task.schemas.len()];
+    }
+    let part = |v: &LValue| match v {
+        LValue::None => u16::MAX,
+        LValue::Part { part, .. } => *part,
+    };
+    // Each write, with the parts its schema requires of the same instance.
+    let mut writes: Vec<((u32, u16), Vec<u16>)> = Vec::new();
+    for schema in &task.schemas {
+        for a in &schema.assigns {
+            let required = schema
+                .conditions
+                .iter()
+                .filter(|c| c.var == a.fact.var && c.inv == a.fact.inv && c.value != a.fact.value)
+                .map(|c| part(&c.value))
+                .collect();
+            writes.push(((a.fact.var, part(&a.fact.value)), required));
+        }
+    }
+    let written: HashSet<(u32, u16)> = writes.iter().map(|(k, _)| *k).collect();
+    let mut once: HashSet<(u32, u16)> = HashSet::new();
+    let candidates: HashSet<(u32, u16)> = task
+        .schemas
+        .iter()
+        .flat_map(|s| s.conditions.iter().map(|c| (c.var, part(&c.value))))
+        .collect();
+    for k in &candidates {
+        if !written.contains(k) {
+            once.insert(*k);
+        }
+    }
+    if mode != "base" {
+        loop {
+            let mut grew = false;
+            for k in &candidates {
+                if once.contains(k) {
+                    continue;
+                }
+                let ok = writes
+                    .iter()
+                    .filter(|(w, _)| w == k)
+                    .all(|(_, req)| req.iter().any(|q| once.contains(&(k.0, *q))));
+                if ok {
+                    once.insert(*k);
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+    }
+    task.schemas
+        .iter()
+        .map(|schema| {
+            schema
+                .conditions
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    c.inv.len() == 1
+                        && once.contains(&(c.var, part(&c.value)))
+                        && schema.assigns.iter().any(|a| {
+                            a.fact.var == c.var && a.fact.inv == c.inv && a.fact.value != c.value
+                        })
+                })
+                .map(|(i, c)| (i as u16, c.var, part(&c.value)))
+                .collect()
+        })
+        .collect()
 }
 
 impl<'a> Ctx<'a> {
@@ -464,9 +556,11 @@ impl<'a> Ctx<'a> {
         for (var, inv) in task.init.keys() {
             init_instances.entry(*var).or_default().insert(inv.clone());
         }
+        let consumed_once = consumed_once(task);
         Ctx {
             task,
             types,
+            consumed_once,
             init_instances,
             init_rows,
             static_tables,
@@ -930,6 +1024,20 @@ pub fn refine_open_with(
         }
         for (l, r) in &schema.inequalities {
             cs.push((*l, n, *r, n, false));
+        }
+        // Instances consumed once ([`Ctx::consumed_once`]) differ from those
+        // the plan's other steps consume.
+        for &(ci, var, part) in &ctx.consumed_once[schema_index as usize] {
+            let t = schema.conditions[ci as usize].inv[0];
+            for m in 1..n {
+                let other = base.bindings.steps()[m - 1] as usize;
+                for &(cj, var2, part2) in &ctx.consumed_once[other] {
+                    if var2 == var && part2 == part {
+                        let u = ctx.task.schemas[other].conditions[cj as usize].inv[0];
+                        cs.push((t, n, u, m, false));
+                    }
+                }
+            }
         }
         let Some(orderings) = base.orderings.refine_with_step(before(n, c), n) else {
             continue;
@@ -2060,56 +2168,141 @@ pub fn only_new_step(ctx: &Ctx, plan: &Plan, open: Open) -> bool {
 /// [`refine_threat`] from above. A threat
 /// that is no longer possible counts as `None` (it is simply dropped).
 pub fn count_threat_options(ctx: &Ctx, plan: &Plan, threat: &Threat) -> Option<usize> {
-    let link = &threat.link;
-    let w = threat.step();
-    if !threatens(ctx, plan, w, threat.assign, link) {
-        return None;
+    ThreatProbe::new(ctx, plan, threat).options(ctx, &plan.bindings)
+}
+
+/// The parts of [`count_threat_options`] that do not depend on bindings
+/// (the two facts, the ordering window and the promote/demote options),
+/// computed once so that the options under many candidate bindings cost
+/// only codesignation tests ([`viable_values`]).
+struct ThreatProbe<'c> {
+    w: usize,
+    c: usize,
+    f: &'c LFact,
+    g: &'c LFact,
+    /// `threatens` up to its binding tests.
+    live: bool,
+    /// Promotion and demotion options.
+    ordered: usize,
+}
+
+impl<'c> ThreatProbe<'c> {
+    fn new(ctx: &'c Ctx, plan: &Plan, threat: &Threat) -> Self {
+        let link = &threat.link;
+        let w = threat.step();
+        let c = link.consumer();
+        let f = ctx.condition(plan, c, link.cond);
+        let g = ctx.assignment(plan, w, threat.assign);
+        let live = w != link.producer()
+            && w != c
+            && f.var == g.var
+            && plan
+                .orderings
+                .possibly_after(w, StepTime::AtEnd, link.producer(), StepTime::AtEnd)
+            && plan
+                .orderings
+                .possibly_before(w, StepTime::AtEnd, c, StepTime::AtStart);
+        let mut ordered = 0;
+        if live {
+            if link.producer() != INIT_ID
+                && plan.orderings.possibly_before(
+                    w,
+                    StepTime::AtEnd,
+                    link.producer(),
+                    StepTime::AtStart,
+                )
+            {
+                ordered += 1;
+            }
+            if c != GOAL_ID
+                && plan
+                    .orderings
+                    .possibly_before(c, StepTime::AtEnd, w, StepTime::AtStart)
+            {
+                ordered += 1;
+            }
+        }
+        ThreatProbe {
+            w,
+            c,
+            f,
+            g,
+            live,
+            ordered,
+        }
     }
-    let c = link.consumer();
-    let mut n = 0;
-    if link.producer() != INIT_ID
-        && plan
-            .orderings
-            .possibly_before(w, StepTime::AtEnd, link.producer(), StepTime::AtStart)
-    {
-        n += 1;
+
+    /// What [`viable_values`] needs under bindings `b`: `None` when the
+    /// threat no longer threatens, else whether it has no resolution left.
+    /// Equivalent to testing `options(..) == Some(0)`, but a threat with an
+    /// ordering option can never be dead, so its separation tests are
+    /// skipped.
+    fn dead_under(&self, ctx: &Ctx, b: &LBindings) -> Option<bool> {
+        if self.ordered > 0 {
+            return self.threatens_under(ctx, b).then_some(false);
+        }
+        self.options(ctx, b).map(|n| n == 0)
     }
-    if c != GOAL_ID
-        && plan
-            .orderings
-            .possibly_before(c, StepTime::AtEnd, w, StepTime::AtStart)
-    {
-        n += 1;
-    }
-    let f = ctx.condition(plan, c, link.cond);
-    let g = ctx.assignment(plan, w, threat.assign);
-    let b = &plan.bindings;
-    // Separation counts once, as VHPOP's disjunctive separation goal does.
-    // Pairwise tests, without building the bindings: an upper bound.
-    let separable = (0..f.inv.len()).any(|i| {
-        (0..i).all(|j| b.terms_can_equal(g.inv[j], w, f.inv[j], c))
-            && !b.terms_equal(g.inv[i], w, f.inv[i], c)
-    });
-    if separable {
-        n += 1;
-    }
-    let agrees = match (&f.value, &g.value) {
-        _ if ctx.positive => false,
-        (LValue::Part { part: p, args: a }, LValue::Part { part: q, args: x }) if p == q => {
-            f.inv
+
+    /// The binding tests of [`threatens`].
+    fn threatens_under(&self, ctx: &Ctx, b: &LBindings) -> bool {
+        let (w, c, f, g) = (self.w, self.c, self.f, self.g);
+        if !self.live
+            || !f
+                .inv
                 .iter()
                 .zip(&g.inv)
                 .all(|(t, u)| b.terms_can_equal(*u, w, *t, c))
-                && a.iter()
-                    .zip(x)
-                    .all(|(y, v)| b.terms_can_equal(*v, w, *y, c))
+        {
+            return false;
         }
-        _ => false,
-    };
-    if agrees {
-        n += 1;
+        if ctx.positive {
+            return true;
+        }
+        match (&f.value, &g.value) {
+            (LValue::None, LValue::None) => false,
+            (LValue::Part { part: p, args: a }, LValue::Part { part: q, args: x }) if p == q => {
+                !a.iter().zip(x).all(|(y, v)| b.terms_equal(*v, w, *y, c))
+            }
+            _ => true,
+        }
     }
-    Some(n)
+
+    /// [`count_threat_options`] under bindings `b` (with the plan's
+    /// orderings): `None` when the threat no longer threatens.
+    fn options(&self, ctx: &Ctx, b: &LBindings) -> Option<usize> {
+        if !self.threatens_under(ctx, b) {
+            return None;
+        }
+        let (w, c, f, g) = (self.w, self.c, self.f, self.g);
+        let mut n = self.ordered;
+        // Separation counts once, as VHPOP's disjunctive separation goal does.
+        // Pairwise tests, without building the bindings: an upper bound.
+        let separable = (0..f.inv.len()).any(|i| {
+            (0..i).all(|j| b.terms_can_equal(g.inv[j], w, f.inv[j], c))
+                && !b.terms_equal(g.inv[i], w, f.inv[i], c)
+        });
+        if separable {
+            n += 1;
+        }
+        let agrees = match (&f.value, &g.value) {
+            _ if ctx.positive => false,
+            (LValue::Part { part: p, args: a }, LValue::Part { part: q, args: x }) if p == q => {
+                f.inv
+                    .iter()
+                    .zip(&g.inv)
+                    .all(|(t, u)| b.terms_can_equal(*u, w, *t, c))
+                    && a.iter()
+                        .zip(x)
+                        .all(|(y, v)| b.terms_can_equal(*v, w, *y, c))
+            }
+            _ => false,
+        };
+        if agrees {
+            n += 1;
+        }
+        Some(n)
+    }
 }
 
 /// Whether some step that may precede the consumer may write the condition's
@@ -2266,23 +2459,27 @@ pub fn viable_values(
     objects: &[Object],
     touching: &[Threat],
 ) -> Vec<(Object, usize)> {
+    // Orderings do not change with a binding: only the codesignation tests
+    // are repeated per object, on the bindings alone.
+    let probes: Vec<ThreatProbe> = touching
+        .iter()
+        .map(|t| ThreatProbe::new(ctx, plan, t))
+        .collect();
     let mut out = Vec::new();
     for &o in objects {
         let Some(bindings) = plan.bindings.bind(class, o) else {
             continue;
         };
-        let mut probe = plan.clone();
-        probe.bindings = bindings;
         let mut removed = 0;
         let mut dead = false;
-        for t in touching {
-            match count_threat_options(ctx, &probe, t) {
+        for probe in &probes {
+            match probe.dead_under(ctx, &bindings) {
                 None => removed += 1,
-                Some(0) => {
+                Some(true) => {
                     dead = true;
                     break;
                 }
-                Some(_) => {}
+                Some(false) => {}
             }
         }
         if !dead {
